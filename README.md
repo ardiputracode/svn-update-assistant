@@ -174,4 +174,4 @@ Developed by [Ardi Putra](https://github.com/ardiputracode). This project — in
 
 ## License
 
-Add your license here (for example, MIT).
+This project is licensed under the MIT License. See the [LICENSE](LICENSE) file for details.

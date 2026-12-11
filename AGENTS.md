@@ -143,7 +143,7 @@ This project uses eight workflow skills: `token-discipline`, `project-qa`, `feat
 | Question about how the project works (no edits) | `project-qa` |
 | Large, cross-module, risky, or unclear feature (thresholds are in the skill) | `feature-planning`, then wait for approval |
 | Small low-risk feature, or implementing an approved plan | `feature-workflow` |
-| Changing the look: redesign, theme, layout, CSS, UI components (large redesign: `feature-planning` first) | `ui-workflow` |
+| Changing the look: redesign, theme, layout, Iced UI components in `src/main.rs` (large redesign: `feature-planning` first) | `ui-workflow` |
 | Bug, error, crash, failing test | `bugfix-workflow` |
 | Switching model/session or resuming work | `handoff` (WRITE / READ) |
 | Changelog, commit, push, only when explicitly requested | `git-commit-push` (not shown in the skill list; load by ID) |
@@ -177,29 +177,30 @@ The full version is in the `token-discipline` skill.
 
 ## 10. UI Work Rules
 
-Applies to every UI, CSS, or layout change, including redesigns through the `ui-workflow` skill (supporting files are in `docs/ui/`). Sections 1–5 still win if they conflict with this section.
+Applies to every UI or layout change, including redesigns through the `ui-workflow` skill. Sections 1–5 still win if they conflict with this section.
 
-- Before **any UI/CSS/layout change**, read `docs/ui/APP-MAP.md` and `docs/ui/DESIGN-SPEC.md`. If `APP-MAP.md` does not exist yet (only `APP-MAP.template.md`), fill it from the actual code before changing the UI.
-- Use the existing design tokens (CSS variables). Do not hardcode colors and do not add a second theme mechanism.
-- A separate design skill such as `ui-ux-pro-max` is optional input only: `DESIGN-SPEC.md` wins, and `--persist`/`--tokens` must not create a second token source.
-- Follow the conventions in APP-MAP §8 for new screens/components.
-- Do not break any feature in APP-MAP §5. If you add, move, or remove a feature/screen, update APP-MAP in the same change.
-- A new runtime dependency needs justification (reason, function, why existing ones are not enough, risk) and approval per section 7. Dev dependencies for QA (Playwright, axe-core) are considered approved when the user asks for a redesign through `ui-workflow`.
-- After the change: run the build, check Light and Dark, then add one line to APP-MAP §11 (change log).
+The `docs/ui/` design kit (APP-MAP, DESIGN-SPEC, RULES, QA, contrast checker) is retired for this repository and must not be recreated. This app has no CSS or web UI: the interface is the native Iced GUI in `src/main.rs` (`Theme::Dark`, Segoe UI; see the `codebase-guide` skill). There is no maintained APP-MAP file; `src/main.rs` (`App`, `Message`, `update`, `view`) plus `README.md` (Desktop GUI usage) are the UI map.
+
+- Before **any UI/layout change**, read the `codebase-guide` skill and the relevant `update`/`view` sections in `src/main.rs`. Use `rg` first; the code wins if it contradicts this section.
+- Use the existing Iced theme and widget/style helpers in `src/main.rs` (for example `Theme::Dark`, `muted_text_style`, `error_text_style`). Do not add a second theme mechanism or a CSS/token system.
+- A separate design skill such as `ui-ux-pro-max` is optional input only: the existing Iced theme in `src/main.rs` wins, and `--persist`/`--tokens` must not create a second token source.
+- Preserve every existing GUI feature and handler: parent/standalone folder management, Rescan, enable checkboxes, search/status filter, Update All/Selected/Single, Stop/cancel, Settings (TortoiseProc path, notification mode, webhook + Test, log retention), and the log panel (Copy/Export/Clear, stick-to-bottom). A moved or restyled control keeps its behavior. Never replace working UI with a static mockup.
+- If you add, move, or remove a feature/control, update the `codebase-guide` skill and `README.md` (Desktop GUI) in the same change when they describe it.
+- A new runtime dependency needs justification (reason, function, why existing ones are not enough, risk) and approval per section 7. Browser QA tooling (Playwright, axe-core) does not apply to this native Iced UI unless the user explicitly asks for it.
+- After the change: run the configured checks (`cargo test`; `cargo build --release` when the change affects the binary), launch the app only with approval and never against real working copies without explicit approval, and report visual items as `Not Verified` unless the rendered result was actually viewed.
 - A large redesign is a large feature: start with `feature-planning`, work one task or phase per session, and use `handoff` when switching sessions or models.
 
 ### UI text and language
 
-- Keep existing UI text as it is; do not translate or rewrite it just because of the redesign (per the exception in section 1). If a label must change for layout reasons, record it in APP-MAP §10.
+- Keep existing UI text as it is; do not translate or rewrite it just because of the redesign (per the exception in section 1). If a label must change for layout reasons, note it in the `codebase-guide` skill.
 - **New** UI text must be English (section 1.5), even if the existing text on that screen uses another language.
 
 ### Git during a redesign
 
 - Do the redesign on a new branch (`ui-redesign`); creating this branch is considered requested when the user asks for a redesign through `ui-workflow`. Commits and pushes still happen only when explicitly requested (section 9).
-- Put the `.ui-review/` folder (QA scripts and screenshots) in `.gitignore` without overwriting existing rules.
+- If QA screenshots/scripts are captured, put them in `.ui-review/` and add that folder to `.gitignore` without overwriting existing rules.
 
 ### Code and documentation
 
 - Source files created or changed during the redesign still require headers, function documentation, and comments per sections 2–3, and the section 5 review before reporting done.
-- Kit documentation files (`docs/ui/*.md`) do not need code headers.
-- The section 8 Loop Guard applies. The visual iteration limit (max 3 per screen, except critical defects) follows `docs/ui/RULES.md`.
+- The section 8 Loop Guard applies. The visual iteration limit is max 3 per screen, except critical defects (broken feature, unreadable text), which must be fixed.

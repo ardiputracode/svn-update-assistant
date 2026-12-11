@@ -11,13 +11,14 @@
 |---|---|
 | Product name | `SVN Update Assistant` |
 | Tagline | Simplify and Automate SVN Updates |
-| Executable | `SVNUpdateAssistant.exe` |
+| Executable | `svn-update-assistant.exe` |
 | Repository | `svn-update-assistant` |
-| Package name (npm) | `svn-update-assistant` |
-| Build `productName` | `SVNUpdateAssistant` |
-| Current form | Batch script `update-all-SVN.bat` (published as "TortoiseSVN Update Utility") |
+| Package name | `svn-update-assistant` (Cargo crate and binary, `Cargo.toml:2,9-11`) |
+| Build `productName` | Not applicable (no npm/package.json build) |
+| Current form | Rust + Iced desktop GUI (`src/`, primary interface) plus batch fallback `update-all-SVN.bat` |
 
-> Note: the `name` field in `package.json` must be lowercase, so use `svn-update-assistant`. The `SVNUpdateAssistant` form is used for `productName` and the executable name.
+> Note: there is no `package.json` in this repository. The lowercase
+> `svn-update-assistant` name is the Cargo package and binary name.
 
 ### Disclaimer
 
@@ -239,14 +240,17 @@ Reduce repetitive SVN maintenance tasks by turning multiple manual project updat
 
 ---
 
-## 9. Roadmap Ideas (App Version)
+## 9. Roadmap (App Version)
 
-In line with the "Simplify and Automate" branding, these features would make sense for `SVNUpdateAssistant.exe`:
+In line with the "Simplify and Automate" branding, the desktop app
+(`svn-update-assistant.exe`) now implements most of the original app ideas:
 
-- Pick the parent folder through a GUI (no need to place the script inside it)
-- A list of working copies with per-folder status (success, failed, conflict)
-- Built-in scheduled updates (no Startup folder shortcut needed)
-- Recursive working copy discovery
-- Update result logs
-- Notifications when updates finish or fail
-- A configurable TortoiseSVN path setting
+- [x] Pick parent folders through a GUI (no need to place the script inside them);
+  individually added single folders are also supported
+- [x] A list of working copies with per-folder status (success is inferred from a
+  clean TortoiseProc exit; accurate conflict detection needs a future `svn.exe` mode)
+- [ ] Built-in scheduled updates (no Startup folder shortcut needed)
+- [ ] Recursive working copy discovery
+- [x] Update result logs (live panel plus append-only daily log files)
+- [x] Notifications when updates finish or fail (Windows toasts)
+- [x] A configurable TortoiseSVN path setting

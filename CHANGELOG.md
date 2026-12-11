@@ -11,12 +11,9 @@ All notable changes to this project are documented here.
   TortoiseSVN installation, keeping conflict dialogs open for review.
 - `README.md` and `docs/SVN-Update-Assistant.md`: user guide and product
   notes covering setup, the placement contract, Windows Startup auto-start,
-  and the planned desktop-app roadmap.
+  and the desktop-app roadmap.
 - `AGENTS.md` and the project workflow skills under `.opencode/skills/`,
   including `codebase-guide` for repository knowledge.
-- `docs/ui/` design documentation from the skills kit, including
-  `DESIGN-SPEC.md`, the `APP-MAP` template, and the WCAG contrast checker
-  at `docs/ui/tools/contrast-check.mjs`.
 
 ### Added
 
@@ -36,12 +33,20 @@ All notable changes to this project are documented here.
 - Generic webhook POSTs (`project_finished`, `run_finished`) with
   camelCase JSON payloads, timeout, and exactly one retry.
 - Credit footer in the GUI and a Credits section in `README.md`.
+- `LICENSE`: MIT license file, matching the `license` field in `Cargo.toml`.
 
 ### Changed
 
 - `README.md`: documented the desktop GUI (build, usage, config and log
   locations, notification modes, webhook payload, tests) and marked the
   completed roadmap items.
+- `README.md`: License section now points to the `LICENSE` file instead of a
+  placeholder.
+- `docs/SVN-Update-Assistant.md`: refreshed app identity and roadmap to the
+  current `svn-update-assistant.exe` Rust/Iced GUI plus batch fallback.
+- `AGENTS.md` (section 10) and `.opencode/skills/ui-workflow/SKILL.md`: the
+  `docs/ui/` design kit is retired for this repository; UI rules now describe
+  the native Iced UI in `src/main.rs` instead of CSS tokens/APP-MAP files.
 
 ### Fixed
 
