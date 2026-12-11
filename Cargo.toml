@@ -1,0 +1,32 @@
+[package]
+name = "svn-update-assistant"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.88"
+description = "Desktop GUI that sequentially updates first-level SVN working copies through TortoiseProc.exe"
+license = "MIT"
+
+[[bin]]
+name = "svn-update-assistant"
+path = "src/main.rs"
+
+[dependencies]
+# GUI framework (Elm-style boot/update/view). The tokio feature makes Task
+# futures run on a tokio runtime, which reqwest and tokio::process need.
+iced = { version = "0.14", features = ["tokio", "sipper"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+dirs = "6"
+chrono = "0.4"
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
+tokio = { version = "1", features = ["rt", "time", "macros", "sync", "process", "io-util"] }
+rfd = { version = "0.17", default-features = false }
+
+[target.'cfg(windows)'.dependencies]
+tauri-winrt-notification = "0.8"
+
+[dev-dependencies]
+tempfile = "3"
+
+[profile.release]
+opt-level = 3
