@@ -5,7 +5,7 @@ description: "Use when implementing features, fixing bugs, refactoring, or navig
 
 # Codebase Guide
 
-> Last verified against commit `04c0af2` on 2026-12-14.
+> Last verified against commit `6ee1868` on 2026-12-14.
 
 ## Project Overview
 
@@ -63,8 +63,9 @@ docs/plans/system-tray-and-auto-update-svn.md  approved tray/startup plan
 .opencode/skills/           workflow skills (how to work), not app modules
 ```
 
-`docs/ui/` (design-kit docs, APP-MAP template, DESIGN-SPEC, contrast checker) no
-longer exists in the repository.
+`docs/ui/` holds the generic UI kit files (APP-MAP, APP-MAP template,
+RULES, QA, contrast checker); `docs/ui/DESIGN-SPEC.md` is per-project and
+does not exist yet (created by the `design-spec` skill after approval).
 
 ## Architecture
 
@@ -316,9 +317,10 @@ app or running updates against real working copies needs explicit approval.
   `svn.exe` CLI mode (needed for accurate conflict/revision status). These are
   large features - use `feature-planning` and get approval first (AGENTS.md section 6).
 - GUI visual work: the UI is Iced code in `src/main.rs` (`Theme::Dark`, Segoe UI,
-  fixed 1150x760 window; `src/main.rs:87-120`) - there are no CSS/design tokens.
-  The `docs/ui/` kit is retired for this repository per AGENTS.md section 10;
-  follow `ui-workflow` (adapted to Iced) and do not recreate the kit or an APP-MAP.
+  fixed 1150x760 window; `src/main.rs:87-120`) - there are no CSS/design tokens
+  in the code. Follow AGENTS.md section 10 and `ui-workflow`: read
+  `docs/ui/APP-MAP.md` (and `docs/ui/DESIGN-SPEC.md` once it exists) before
+  changing the UI, and update APP-MAP in the same change.
 
 ## Debugging Guide
 
@@ -384,10 +386,12 @@ app or running updates against real working copies needs explicit approval.
 
 ## Common Pitfalls
 
-- `docs/ui/` kit retired: AGENTS.md section 10 and the `ui-workflow` skill no
-  longer reference APP-MAP/DESIGN-SPEC/RULES/QA files (they were removed with the
-  kit). Do not recreate them; the Iced UI in `src/main.rs` plus this guide and
-  `README.md` are the UI map.
+- `docs/ui/` is the generic UI kit (AGENTS.md section 10): `APP-MAP.md` is the
+  maintained UI map and must be read before UI changes and updated in the same
+  change; `DESIGN-SPEC.md` does not exist yet and is created only by the
+  `design-spec` skill after approval. The implementation is still the Iced UI
+  in `src/main.rs` — this repo has no CSS/token file, so the kit's
+  `contrast-check.mjs` has no token source to run against (APP-MAP section 7).
 - Product identity is `svn-update-assistant.exe` (`README.md:164-171`,
   `Cargo.toml:9-11`); there is no npm `package.json` or `SVNUpdateAssistant.exe`.
 - The batch/Rust parity contract is load-bearing: `.svn` test is
@@ -468,8 +472,9 @@ app or running updates against real working copies needs explicit approval.
    folders, loopback webhook receiver) instead of real updates.
 7. Treat roadmap items (recursion, scheduling, `svn.exe` CLI mode) as unimplemented
    until code exists; the GUI itself is implemented.
-8. For UI tasks, edit the Iced view in `src/main.rs` following AGENTS.md section 10
-   and `ui-workflow`; do not recreate the retired `docs/ui/` kit.
+8. For UI tasks, follow AGENTS.md section 10 and `ui-workflow`: read
+   `docs/ui/APP-MAP.md` first (and `DESIGN-SPEC.md` once it exists), edit the
+   Iced view in `src/main.rs`, and update APP-MAP in the same change.
 9. Preserve the startup/tray invariants: X exits unless the tray exists AND
    `minimize_to_tray_on_close` is on; tray Quit cancels a running update first; only
    `--minimized` autostart launches may auto-update (after 60 s, enabled projects
