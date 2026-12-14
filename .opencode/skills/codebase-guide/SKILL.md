@@ -5,9 +5,7 @@ description: "Use when implementing features, fixing bugs, refactoring, or navig
 
 # Codebase Guide
 
-> Last verified against commit `e8f237a` on 2026-12-11; updated for the system
-> tray/startup auto-update work (uncommitted) on 2026-12-14 and the
-> Projects/Settings page restructure (uncommitted, branch `ui-redesign`).
+> Last verified against commit `04c0af2` on 2026-12-14.
 
 ## Project Overview
 
@@ -157,7 +155,7 @@ event stream (`Subscription::run(tray_action_stream)`); X either hides via
 No database or server. Batch flow is: filesystem scan (`for /d (*)` + `.svn`
 existence test) -> side effect per folder (TortoiseSVN update dialog, waited on via
 `start /wait`) -> console echo. `/closeonend:1` auto-closes the dialog only on a clean
-update; errors or conflicts leave it open for review (`docs/SVN-Update-Assistant.md:128`).
+update; errors or conflicts leave it open for review (`docs/SVN-Update-Assistant.md:129`).
 
 GUI flow: persisted `AppConfig` -> `scanner::scan_all` merges discovered folders with
 saved enabled/label state -> `runner` spawns one TortoiseProc at a time and streams
@@ -239,7 +237,9 @@ and exits with code 1 (`update-all-SVN.bat:14-19`). Per-folder update failures a
 inspected (no `errorlevel` check); the loop continues and the final message prints
 regardless (`:25-35`). Do not treat the batch exit code as a per-project result.
 
-GUI: missing executable fails every queued project (no spawn) and logs the path
+GUI: a missing executable is caught by `App::start_run` before any run starts
+(it logs the path and stays idle, no spawn; `src/main.rs:588-596`); calling
+`runner::run_all` directly likewise fails every queued project without spawning
 (`src/runner.rs:160-196`); spawn/wait failures become `Failed` for that project
 (`src/runner.rs:351-359,428-433`); a non-zero exit becomes `Failed` with the exit code
 (`src/runner.rs:419-424`). Scanner problems (missing/not-a-folder parent, standalone
@@ -255,12 +255,11 @@ logged/status-surfaced only - they must never abort or fail a run
 
 ## Development Workflow
 
-Commands below were read from `README.md:97-102,151` and `Cargo.toml`. During the
-tray/startup and Projects/Settings page work `cargo test` and
-`cargo build --release` were run successfully on Windows, and the user visually
-verified the Projects/Settings page layout on 2026-12-14. The full release-exe
-smoke (tray Show/Quit clicks, real logon autostart, close-to-tray,
-quit-before-60 s cancel, moved-exe heal) was not performed.
+Commands below were read from `README.md:97-102,151` and `Cargo.toml` and were
+not run as part of this skill audit. The full release-exe smoke (tray Show/Quit
+clicks, real logon autostart, close-to-tray, quit-before-60 s cancel, moved-exe
+heal) must be reported as Not Verified unless actually performed; launching the
+app or running updates against real working copies needs explicit approval.
 
 - Run the batch fallback: place `update-all-SVN.bat` in the parent folder and
   double-click it (`README.md:25-41`).
@@ -326,8 +325,9 @@ quit-before-60 s cancel, moved-exe heal) was not performed.
 - "TortoiseProc.exe not found": batch - check `update-all-SVN.bat:9`; GUI - check the
   Settings path / `tortoise_proc_path` in `config.json` (`src/config.rs:113`) against
   the actual install (`README.md:22`). At GUI boot a missing path is only a log
-  warning; at run start it fails every queued project (`App::boot`,
-  `src/runner.rs:160-196`).
+  warning; at run start `App::start_run` logs the path and stays idle without
+  spawning (`src/main.rs:588-596`), while `runner::run_all` itself fails every
+  queued project (`src/runner.rs:160-196`).
 - Wrong folders updated (batch): the script works from its own folder (`%~dp0`, `:11`)
   - check where the `.bat` file actually sits, not where it was launched from.
   In the GUI, check the persisted parent/standalone folders instead; Rescan rebuilds
@@ -355,7 +355,9 @@ quit-before-60 s cancel, moved-exe heal) was not performed.
   forced visible (`Message::WindowIdDiscovered`).
 - App will not exit after Quit while updating: expected cancel-then-exit; the window
   closes after `RunFinished` and only when the runner has stopped the current child.
-  If a TortoiseProc conflict/auth dialog is open, the runner waits for the user.
+  If a TortoiseProc conflict/auth dialog is open, the runner waits for the user
+  until Stop/Quit sets the cancel flag, which kills the child
+  (`src/runner.rs:393-410`).
 - Start with Windows does nothing: inspect HKCU
   `Software\Microsoft\Windows\CurrentVersion\Run`, value `SVN Update Assistant`.
   It stores the exe that was running when enabled (a `cargo run` debug path is a common

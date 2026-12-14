@@ -9,7 +9,7 @@ Follow `token-discipline` throughout.
 
 If the failure appeared while verifying a feature you just implemented in this session, use the “When verification fails” process in `feature-workflow` instead. It starts from your own diff and avoids an unnecessary codebase-wide bug hunt.
 
-For a visual or layout defect, also follow `ui-workflow` section A: use design tokens, check Light and Dark, and update `docs/ui/APP-MAP.md` if the UI structure changes.
+For a visual or layout defect, also follow `ui-workflow` section A: use the project's design tokens, check every visual mode the project defines, and update `docs/ui/APP-MAP.md` if the UI structure changes.
 
 ## Steps
 
