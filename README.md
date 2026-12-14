@@ -13,6 +13,8 @@ Update all your SVN working copies with a single double-click. SVN Update Assist
 - **Visible errors:** the TortoiseSVN dialog stays open when an update has errors or conflicts
 - **No extra software:** uses your existing TortoiseSVN installation
 - **Optional auto-start:** can run automatically every time you log in to Windows
+- **System tray residency (desktop app):** keep the app running in the tray, reopen it from the tray icon, and quit explicitly
+- **Startup auto-update (desktop app):** after a Windows autostart launch, update only the enabled projects once, 60 seconds after start
 
 ## Requirements
 
@@ -62,7 +64,7 @@ Key behaviors:
 | Sequential updates | Projects are updated one at a time, not in parallel |
 | Auto-close | The dialog closes by itself only when the update finishes without errors or conflicts |
 
-## Run Automatically at Windows Startup
+## Batch: Run Automatically at Windows Startup
 
 1. Right-click `update-all-SVN.bat` and choose **Create shortcut**.
 2. Press `Win + R`, type `shell:startup`, and press **Enter**.
@@ -104,14 +106,27 @@ cargo build --release   :: produces target\release\svn-update-assistant.exe
 1. Click **Add Parent Folder** and pick a folder that directly contains your SVN working copies. Each parent can be removed again with its **Remove** button. Alternatively, click **Add Folder** to add one single working-copy folder directly (useful when working copies are scattered); a folder without a `.svn` inside is kept in the list with a visible error instead of becoming a project. Single folders are also removable and are remembered across restarts like parent folders.
 2. Working copies appear with an enable checkbox (remembered across restarts), status, last run time, and duration.
 3. **Update All** updates every enabled project; **Update Selected** updates the enabled projects currently shown by the search/status filter; each row's **Update** button updates just that project. **Stop** terminates the currently running update.
-4. The bottom log panel streams every line live; **Copy** copies it, **Export** saves it to a file, **Clear** clears the panel only (daily log files stay on disk), and **Stick to bottom** keeps the newest line visible.
-5. **Settings** holds the `TortoiseProc.exe` path (with a file picker and Found/Not found indicator), the notification mode, webhook settings with a **Test** button, and the log retention in days.
+4. The log panel below the project table streams every line live; **Copy** copies it, **Export** saves it to a file, **Clear** clears the panel only (daily log files stay on disk), and **Stick to bottom** keeps the newest line visible. The log panel exists only on the **Projects** page.
+5. The tabs at the top switch between the **Projects** page (folders, project table, log) and the **Settings** page. **Settings** holds the `TortoiseProc.exe` path (with a file picker and Found/Not found indicator), the notification mode, webhook settings with a **Test** button, the log retention in days, and the startup/tray options. While an update is running, the **Stop** button in the header stays visible on both pages.
+6. **Startup and tray options** live on the **Settings** page:
+   - **Start with Windows** creates a per-user entry in the Windows Run key (no admin rights) that launches the app with `--minimized` after you sign in. Removing the check removes the entry.
+   - **Start minimized** opens the app hidden in the system tray on a normal launch.
+   - **Minimize to tray on close** makes the window's X button hide the window instead of exiting. Use the tray menu's **Show** to reopen it and **Quit** to really exit. A left click or double click on the tray icon also shows the window.
+   - **Auto-update on startup** updates the enabled projects 60 seconds after a Windows autostart launch only. Manual launches never auto-update, and quitting before the delay cancels it. The settings page reports whether the system tray is active.
+
+If the system tray cannot be created, the app logs a warning, never hides the window, and the X button keeps exiting normally. Quitting while an update is running cancels the run first and exits when the current update has stopped.
+
+**Autostart caveats:**
+
+- The Windows entry stores the path of the executable that was running when you enabled the option. Enabling it from a `cargo run` debug build points Windows at the debug executable; re-enable it from `target\release\svn-update-assistant.exe` for normal use.
+- Moving the release executable after enabling autostart leaves the old path behind. Launch the executable once from its new location and the app rewrites the entry automatically at boot (when **Start with Windows** is still enabled).
+- If all startup/tray options are off, the app behaves as before: it starts visible, X exits, and no update runs automatically. It still creates a tray icon with Show/Quit while it is running.
 
 **Where data is stored** (under `%APPDATA%\svn-update-assistant\`):
 
 | File | Purpose |
 |---|---|
-| `config.json` | Parent folders, individually added single folders, per-project enabled flags, TortoiseProc path, notification mode, webhook settings, log retention |
+| `config.json` | Parent folders, individually added single folders, per-project enabled flags, TortoiseProc path, notification mode, webhook settings, log retention, and startup/tray options |
 | `logs\svn-update-assistant-YYYY-MM-DD.log` | Append-only daily logs, pruned after the configured retention days (default 30) |
 
 **Notifications:** a Windows toast can be sent for every finished project, failures only, one summary per run, failures + summary (default), or never.
@@ -131,9 +146,9 @@ cargo build --release   :: produces target\release\svn-update-assistant.exe
 }
 ```
 
-`event` is `project_finished` or `run_finished` (the latter omits the project fields and reports `succeeded`/`failed`/`cancelled` for the whole run). `trigger` is `toolbar`, `selected`, or `single project`.
+`event` is `project_finished` or `run_finished` (the latter omits the project fields and reports `succeeded`/`failed`/`cancelled` for the whole run). `trigger` is `toolbar`, `selected`, `single project`, or `startup` (the delayed startup auto-update).
 
-**Tests:** `cargo test` runs the automated suite (config round-trips, scanning, sequential runner/cancel against a compiled stub executable, log retention, webhook delivery to a local receiver, and App state transitions — no real working copy is ever updated). `cargo test send_real_toast_smoke -- --ignored --nocapture` shows a real Windows toast as a manual smoke check.
+**Tests:** `cargo test` runs the automated suite (config round-trips, scanning, sequential runner/cancel against a compiled stub executable, log retention, webhook delivery to a local receiver, tray icon decoding/menu mapping, autostart command comparison, and App state transitions for close-to-tray/quit/startup auto-update — no real working copy is ever updated). `cargo test send_real_toast_smoke -- --ignored --nocapture` shows a real Windows toast as a manual smoke check. `cargo test registry_sync_smoke -- --ignored --nocapture` writes and removes a test-only value under the real HKCU Run key as a manual autostart check.
 
 ## How Much Time Does It Save?
 
@@ -163,6 +178,9 @@ Actual results depend on the number of projects, network speed, and project size
 - [ ] Recursive working copy discovery
 - [x] Update logs and notifications
 - [x] Configurable TortoiseSVN path in the UI
+- [x] System tray residency, start with Windows, and startup auto-update (autostart launches only)
+- [ ] App self-update (portable executable must currently be replaced manually)
+- [ ] Single-instance guard and dynamic tray status
 
 ## Disclaimer
 

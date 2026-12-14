@@ -32,11 +32,23 @@ All notable changes to this project are documented here.
   (every / failures only / summary only / failures + summary / off).
 - Generic webhook POSTs (`project_finished`, `run_finished`) with
   camelCase JSON payloads, timeout, and exactly one retry.
+- System tray residency (`src/tray.rs`): the app can stay running in the
+  tray with Show/Quit actions; if the tray cannot be created, the window
+  never hides and closing it exits as before.
+- Windows autostart (`src/autostart.rs`): optional per-user Run-key entry
+  that launches the app minimized at sign-in, with boot-time self-heal when
+  the executable was moved.
+- Startup auto-update: after an autostart launch only, enabled projects
+  update once, 60 seconds after start; quitting earlier cancels it.
 - Credit footer in the GUI and a Credits section in `README.md`.
 - `LICENSE`: MIT license file, matching the `license` field in `Cargo.toml`.
 
 ### Changed
 
+- Desktop GUI layout: separate Projects and Settings pages behind top
+  tabs; the project table and the log panel live on the Projects page
+  only, Settings is a standalone full-height page, and Stop stays in the
+  header while an update is running.
 - `README.md`: documented the desktop GUI (build, usage, config and log
   locations, notification modes, webhook payload, tests) and marked the
   completed roadmap items.
@@ -62,10 +74,11 @@ All notable changes to this project are documented here.
 
 - Text readability: Segoe UI as the default font and larger small-text
   sizes throughout the lists, log panel, and settings hints.
-- Automated coverage: 67 unit tests plus a PE-subsystem regression test
+- Automated coverage: 82 unit tests plus a PE-subsystem regression test
   (`tests/subsystem.rs`) covering config, scanning, the sequential
   runner/cancel against a stub executable, log retention, webhooks,
-  notifications, and App state transitions.
+  notifications, tray icon/menu handling, autostart command comparison,
+  and App state transitions (close-to-tray, quit, startup auto-update).
 
 ### Removed
 

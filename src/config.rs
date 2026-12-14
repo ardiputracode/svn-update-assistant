@@ -2,7 +2,8 @@
  * Purpose: Persisting every user setting of the GUI to a single JSON file.
  * Responsibility: Defining the config model (parent folders, per-project
  * enabled/label state, TortoiseProc path, notification mode, webhook, log
- * retention), loading it at boot, and saving it on every change.
+ * retention, Windows startup/tray options), loading it at boot, and saving
+ * it on every change.
  * Flow: `App` in main.rs owns an `AppConfig`; this module only converts it
  * to/from disk under the OS config directory. No UI dependencies.
  */
@@ -116,6 +117,18 @@ pub struct AppConfig {
     pub webhook: WebhookSettings,
     #[serde(default = "default_log_retention_days")]
     pub log_retention_days: u32,
+    /// Registers the app in the per-user Windows Run key.
+    #[serde(default)]
+    pub auto_start: bool,
+    /// Starts the app hidden in the system tray on a normal launch.
+    #[serde(default)]
+    pub start_minimized: bool,
+    /// Hides the window to the tray instead of exiting on close.
+    #[serde(default)]
+    pub minimize_to_tray_on_close: bool,
+    /// Runs an update for enabled projects 60 seconds after an autostart launch.
+    #[serde(default)]
+    pub auto_update_on_startup: bool,
 }
 
 fn default_tortoiseproc_path() -> PathBuf {
@@ -136,6 +149,10 @@ impl Default for AppConfig {
             notification_mode: NotificationMode::default(),
             webhook: WebhookSettings::default(),
             log_retention_days: default_log_retention_days(),
+            auto_start: false,
+            start_minimized: false,
+            minimize_to_tray_on_close: false,
+            auto_update_on_startup: false,
         }
     }
 }
@@ -279,6 +296,10 @@ mod tests {
         );
         assert!(!config.webhook.enabled);
         assert_eq!(config.log_retention_days, 30);
+        assert!(!config.auto_start);
+        assert!(!config.start_minimized);
+        assert!(!config.minimize_to_tray_on_close);
+        assert!(!config.auto_update_on_startup);
     }
 
     #[test]
@@ -297,6 +318,10 @@ mod tests {
         config.webhook.events = vec!["run_finished".to_string()];
         config.webhook.timeout_secs = 9;
         config.log_retention_days = 7;
+        config.auto_start = true;
+        config.start_minimized = true;
+        config.minimize_to_tray_on_close = true;
+        config.auto_update_on_startup = true;
         config.set_project_enabled(Path::new(r"D:\All Projects\Alpha"), false);
 
         let json = serde_json::to_string_pretty(&config).unwrap();
@@ -316,6 +341,10 @@ mod tests {
         );
         assert_eq!(config.log_retention_days, 30);
         assert_eq!(config.webhook.timeout_secs, 5);
+        assert!(!config.auto_start);
+        assert!(!config.start_minimized);
+        assert!(!config.minimize_to_tray_on_close);
+        assert!(!config.auto_update_on_startup);
     }
 
     #[test]

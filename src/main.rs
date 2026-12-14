@@ -8,43 +8,115 @@
  * Purpose: The Iced GUI shell of SVN Update Assistant.
  * Responsibility: Owning all app state (config, scanned projects, log,
  * run/cancel state, settings fields), handling every `Message` in
- * `update`, and rendering the single-window layout in `view`: toolbar,
- * parent folders, search/filter, project rows, settings section, and the
- * bottom log panel.
- * Flow: `boot` loads the persisted config (`config.rs`), scans parent
- * folders (`scanner.rs`), and prunes old logs (`log.rs`). Runs execute in
- * `worker.rs`/`runner.rs` and stream events back; toast (`notify.rs`) and
- * webhook (`webhook.rs`) side effects are fired from `update` as tasks so
- * they never block the UI or abort a run.
+ * `update`, and rendering the single-window layout in `view`: a header
+ * with status/Stop, Projects/Settings tabs, then either the project
+ * page (toolbar, parent folders, search/filter, project rows, and the
+ * log panel below them) or the standalone Settings page.
+ * Flow: `main` pre-loads the persisted config (`config.rs`) so the initial
+ * window visibility is deterministic, then `boot` scans parent folders
+ * (`scanner.rs`), prunes old logs (`log.rs`), creates the tray icon
+ * (`tray.rs`), refreshes the autostart entry (`autostart.rs`), and arms the
+ * startup auto-update. Runs execute in `worker.rs`/`runner.rs` and stream
+ * events back; toast (`notify.rs`) and webhook (`webhook.rs`) side effects
+ * are fired from `update` as tasks so they never block the UI or abort a run.
  */
+mod autostart;
 mod config;
 mod log;
 mod notify;
 mod runner;
 mod scanner;
+mod tray;
 mod webhook;
 mod worker;
 
 use config::{AppConfig, NotificationMode};
+use iced::futures::SinkExt;
 use iced::widget::{
-    button, checkbox, column, container, pick_list, row, scrollable, text, text_input, Column, Row,
+    button, checkbox, column, container, pick_list, row, scrollable, text, text_input, Column,
     TextInput,
 };
-use iced::{Alignment, Color, Element, Font, Length, Right, Task, Theme};
+use iced::{window, Alignment, Color, Element, Font, Length, Right, Subscription, Task, Theme};
 use runner::{ProjectStatus, ProjectTask, RunRequest, WorkerEvent};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
+use std::time::Duration;
 
+/// Delay before an autostart launch runs the enabled projects.
+const AUTO_UPDATE_DELAY: Duration = Duration::from_secs(60);
+
+/// Facts captured before the Iced application is built.
+#[derive(Debug, Clone, Copy, Default)]
+struct LaunchOptions {
+    /// Windows autostart launched the app (`--minimized` was passed).
+    autostart_launch: bool,
+    /// The initial window starts hidden (autostart or `start_minimized`).
+    start_hidden: bool,
+}
+
+/// What a user close request (X) does in the current state.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CloseBehavior {
+    HideToTray,
+    Exit,
+}
+
+/// Picks the close behavior from tray availability and the user setting.
+fn close_behavior(tray_active: bool, minimize_to_tray_on_close: bool) -> CloseBehavior {
+    if tray_active && minimize_to_tray_on_close {
+        CloseBehavior::HideToTray
+    } else {
+        CloseBehavior::Exit
+    }
+}
+
+/// Top-level page shown below the header tabs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+enum Page {
+    /// Folders, project table, and the log panel below the table.
+    #[default]
+    Projects,
+    /// Settings only; the log panel is not shown here.
+    Settings,
+}
+
+/// Starts the GUI. The config is loaded before Iced builds the window so an
+/// autostart (`--minimized`) or start-minimized launch can be created hidden;
+/// the same facts are passed into `App::boot` for the tray and auto-update.
 pub fn main() -> iced::Result {
-    iced::application(App::boot, App::update, App::view)
-        .title("SVN Update Assistant")
-        .window_size((1150.0, 760.0))
-        .theme(Theme::Dark)
-        // Native Windows UI font: much sharper than the generic fallback
-        // fontdb picks, especially at the small sizes used in lists/logs.
-        .default_font(Font::with_name("Segoe UI"))
-        .run()
+    let (config, load_error) = match AppConfig::load() {
+        Ok(config) => (config, None),
+        Err(err) => (AppConfig::default(), Some(err)),
+    };
+    let autostart_launch = std::env::args().any(|arg| arg == "--minimized");
+    let start_hidden = autostart_launch || config.start_minimized;
+    let launch = LaunchOptions {
+        autostart_launch,
+        start_hidden,
+    };
+    let window_settings = window::Settings {
+        size: iced::Size::new(1150.0, 760.0),
+        visible: !start_hidden,
+        // Close requests are handled by `subscription`/`update` so the app
+        // can hide to the tray or cancel a run before exiting.
+        exit_on_close_request: false,
+        ..window::Settings::default()
+    };
+
+    iced::application(
+        move || App::boot(config.clone(), load_error.clone(), launch),
+        App::update,
+        App::view,
+    )
+    .title("SVN Update Assistant")
+    .window(window_settings)
+    .theme(Theme::Dark)
+    // Native Windows UI font: much sharper than the generic fallback
+    // fontdb picks, especially at the small sizes used in lists/logs.
+    .default_font(Font::with_name("Segoe UI"))
+    .subscription(App::subscription)
+    .run()
 }
 
 /// Live status of one project row in the list.
@@ -172,7 +244,7 @@ enum Message {
     UpdateSelected,
     UpdateSingle(PathBuf),
     Stop,
-    ToggleSettings,
+    PageSelected(Page),
     SearchChanged(String),
     StatusFilterChanged(StatusFilter),
     BrowseTortoisePath,
@@ -184,6 +256,10 @@ enum Message {
     WebhookUrlSubmitted,
     WebhookProjectToggled(bool),
     WebhookRunToggled(bool),
+    AutoStartToggled(bool),
+    StartMinimizedToggled(bool),
+    MinimizeToTrayToggled(bool),
+    AutoUpdateOnStartupToggled(bool),
     RetentionChanged(String),
     RetentionSubmitted,
     TestWebhook,
@@ -191,6 +267,10 @@ enum Message {
     ExportLog,
     ClearLog,
     StickToBottomToggled(bool),
+    WindowIdDiscovered(Option<window::Id>),
+    WindowCloseRequested(window::Id),
+    TrayAction(tray::TrayAction),
+    AutoUpdateDue,
     WorkerProgress(WorkerEvent),
     WorkerFinished(Result<(), String>),
     SideEffectDone(Result<String, String>),
@@ -204,7 +284,8 @@ struct App {
     scan_errors: Vec<String>,
     search: String,
     status_filter: StatusFilter,
-    show_settings: bool,
+    /// Active top-level page (Projects table or Settings).
+    page: Page,
     tortoise_path_text: String,
     webhook_url_text: String,
     webhook_project_events: bool,
@@ -216,19 +297,35 @@ struct App {
     run_trigger: String,
     stick_to_bottom: bool,
     status_message: String,
+    /// Startup facts from `main` (autostart launch and hidden initial window).
+    launch: LaunchOptions,
+    /// Iced window handle once `window::latest()` resolves.
+    window_id: Option<window::Id>,
+    /// Live tray icon; `None` means the tray failed or is unsupported.
+    tray: Option<tray::Tray>,
+    /// A tray Quit was requested while an update is running.
+    pending_quit: bool,
+    /// The first close-to-tray hint is only logged once per session.
+    tray_hint_shown: bool,
+    /// The one-shot startup auto-update was already evaluated.
+    auto_update_handled: bool,
+    /// Registry seam so tests can simulate success/failure without HKCU.
+    autostart_sync: fn(bool) -> Result<(), String>,
 }
 
 impl App {
-    /// Loads the persisted config, scans the configured parents, and
-    /// prepares the log store. This is the Iced boot function.
-    fn boot() -> (Self, Task<Message>) {
-        let (config, load_error) = match AppConfig::load() {
-            Ok(config) => (config, None),
-            Err(err) => (AppConfig::default(), Some(err)),
-        };
+    /// Loads the persisted config, scans the configured parents, prepares the
+    /// log store, and starts the tray/resident behavior. This is the Iced boot
+    /// function; `main` pre-loads the config so the initial window visibility
+    /// is deterministic.
+    fn boot(
+        config: AppConfig,
+        load_error: Option<String>,
+        launch: LaunchOptions,
+    ) -> (Self, Task<Message>) {
         let config_path = AppConfig::default_path();
         let data_dir = log::LogStore::default_data_dir();
-        let mut app = Self::new_with(config, config_path, data_dir);
+        let mut app = Self::new_with_startup(config, config_path, data_dir, launch);
         if let Some(err) = load_error {
             app.add_log(&format!("Could not load config: {err}"));
             app.add_log("Continuing with default settings.");
@@ -246,11 +343,66 @@ impl App {
                 app.config.tortoise_proc_path.display()
             ));
         }
-        (app, Task::none())
+
+        match tray::Tray::new() {
+            Ok(tray) => {
+                app.tray = Some(tray);
+            }
+            Err(err) => {
+                // Without a tray, close requests must keep exiting the app.
+                app.add_log(&format!(
+                    "System tray unavailable ({err}); the window will not hide."
+                ));
+            }
+        }
+
+        // A moved exe leaves a stale Run value behind; rewrite it here so the
+        // next logon starts the app from its current location.
+        if app.config.auto_start {
+            if let Err(err) = autostart::heal_if_enabled(true) {
+                app.add_log(&format!(
+                    "Could not refresh the Windows startup entry: {err}"
+                ));
+            }
+        }
+
+        if launch.start_hidden {
+            if launch.autostart_launch {
+                app.add_log("Started minimized from Windows autostart.");
+            } else {
+                app.add_log("Started minimized in the system tray.");
+            }
+        }
+
+        let mut tasks = vec![window::latest().map(Message::WindowIdDiscovered)];
+        if launch.autostart_launch && app.config.auto_update_on_startup {
+            app.add_log(&format!(
+                "Startup auto-update scheduled in {} seconds.",
+                AUTO_UPDATE_DELAY.as_secs()
+            ));
+            tasks.push(Task::perform(
+                async move {
+                    tokio::time::sleep(AUTO_UPDATE_DELAY).await;
+                },
+                |_| Message::AutoUpdateDue,
+            ));
+        }
+        (app, Task::batch(tasks))
     }
 
     /// Builds the app from explicit paths so tests can use temp folders.
+    #[cfg(test)]
     fn new_with(config: AppConfig, config_path: PathBuf, data_dir: PathBuf) -> Self {
+        Self::new_with_startup(config, config_path, data_dir, LaunchOptions::default())
+    }
+
+    /// Builds the app with explicit launch facts; shared by boot and tests.
+    fn new_with_startup(
+        config: AppConfig,
+        config_path: PathBuf,
+        data_dir: PathBuf,
+        launch: LaunchOptions,
+    ) -> Self {
         let retention_days = config.log_retention_days;
         let mut app = Self {
             tortoise_path_text: config.tortoise_proc_path.display().to_string(),
@@ -272,16 +424,80 @@ impl App {
             scan_errors: Vec::new(),
             search: String::new(),
             status_filter: StatusFilter::All,
-            show_settings: false,
+            page: Page::default(),
             log_store: log::LogStore::new(&data_dir, retention_days),
             is_running: false,
             cancel_flag: Arc::new(AtomicBool::new(false)),
             run_trigger: String::new(),
             stick_to_bottom: true,
             status_message: String::new(),
+            launch,
+            window_id: None,
+            tray: None,
+            pending_quit: false,
+            tray_hint_shown: false,
+            auto_update_handled: false,
+            autostart_sync: autostart::sync_enabled,
         };
         app.rescan_projects();
         app
+    }
+
+    /// Subscriptions for window close requests and tray actions.
+    fn subscription(&self) -> Subscription<Message> {
+        let mut subscriptions = vec![window::close_requests().map(Message::WindowCloseRequested)];
+        if self.tray.is_some() {
+            subscriptions.push(Subscription::run(tray_action_stream).map(Message::TrayAction));
+        }
+        Subscription::batch(subscriptions)
+    }
+
+    /// Hides the window in the tray and logs the one-time hint.
+    fn hide_window(&mut self, id: window::Id) -> Task<Message> {
+        if !self.tray_hint_shown {
+            self.tray_hint_shown = true;
+            self.add_log(
+                "Minimized to the system tray. Use the tray icon to show or quit the app.",
+            );
+            self.status_message = "Running in the system tray.".to_string();
+        }
+        window::set_mode(id, window::Mode::Hidden)
+    }
+
+    /// Reopens and focuses the window from hidden/tray state.
+    fn show_window(&mut self) -> Task<Message> {
+        match self.window_id {
+            Some(id) => Task::batch([
+                window::set_mode(id, window::Mode::Windowed),
+                window::gain_focus(id),
+            ]),
+            None => {
+                self.add_log("The window is not ready yet; try the tray icon again.");
+                Task::none()
+            }
+        }
+    }
+
+    /// Closes the app window, or exits when no window handle is known.
+    fn close_window(&self) -> Task<Message> {
+        match self.window_id {
+            Some(id) => window::close(id),
+            None => iced::exit(),
+        }
+    }
+
+    /// Handles any real exit request. A running update is cancelled first and
+    /// the app closes after `RunFinished` reports the final state.
+    fn request_quit(&mut self) -> Task<Message> {
+        if self.is_running {
+            self.pending_quit = true;
+            self.cancel_flag.store(true, Ordering::SeqCst);
+            self.add_log("Quit requested; stopping the current update before exiting.");
+            self.status_message = "Stopping before quit...".to_string();
+            Task::none()
+        } else {
+            self.close_window()
+        }
     }
 
     /// Rebuilds the project rows from a fresh scan, preserving runtime
@@ -671,8 +887,10 @@ impl App {
                 }
                 Task::none()
             }
-            Message::ToggleSettings => {
-                self.show_settings = !self.show_settings;
+            Message::PageSelected(page) => {
+                // Field state (typed settings text, projects, log buffer)
+                // lives on App, so switching pages loses nothing.
+                self.page = page;
                 Task::none()
             }
             Message::SearchChanged(value) => {
@@ -747,6 +965,65 @@ impl App {
                 self.webhook_run_events = enabled;
                 self.sync_webhook_events();
                 self.persist();
+                Task::none()
+            }
+            Message::AutoStartToggled(enabled) => {
+                // Update the registry first so a failure leaves the setting
+                // and checkbox unchanged (visible revert).
+                match (self.autostart_sync)(enabled) {
+                    Ok(()) => {
+                        self.config.auto_start = enabled;
+                        self.persist();
+                        self.add_log(&format!(
+                            "Start with Windows {}.",
+                            if enabled { "enabled" } else { "disabled" }
+                        ));
+                        self.status_message = if enabled {
+                            "The app will start after you sign in to Windows.".to_string()
+                        } else {
+                            "The Windows startup entry was removed.".to_string()
+                        };
+                    }
+                    Err(err) => {
+                        self.add_log(&format!(
+                            "Could not update the Windows startup entry: {err}"
+                        ));
+                        self.status_message =
+                            "Start with Windows could not be changed.".to_string();
+                    }
+                }
+                Task::none()
+            }
+            Message::StartMinimizedToggled(enabled) => {
+                self.config.start_minimized = enabled;
+                self.persist();
+                self.add_log(&format!(
+                    "Start minimized {} (applies on the next launch).",
+                    if enabled { "enabled" } else { "disabled" }
+                ));
+                Task::none()
+            }
+            Message::MinimizeToTrayToggled(enabled) => {
+                self.config.minimize_to_tray_on_close = enabled;
+                self.persist();
+                self.add_log(&format!(
+                    "Minimize to tray on close {}.",
+                    if enabled { "enabled" } else { "disabled" }
+                ));
+                if enabled && self.tray.is_none() {
+                    self.add_log(
+                        "Warning: the system tray is unavailable, so closing the window still exits.",
+                    );
+                }
+                Task::none()
+            }
+            Message::AutoUpdateOnStartupToggled(enabled) => {
+                self.config.auto_update_on_startup = enabled;
+                self.persist();
+                self.add_log(&format!(
+                    "Auto-update on startup {}.",
+                    if enabled { "enabled" } else { "disabled" }
+                ));
                 Task::none()
             }
             Message::RetentionChanged(value) => {
@@ -830,6 +1107,60 @@ impl App {
                 self.stick_to_bottom = value;
                 Task::none()
             }
+            Message::WindowIdDiscovered(id) => {
+                if let Some(id) = id {
+                    self.window_id = Some(id);
+                    // A hidden start without a tray would leave no reachable
+                    // UI, so fall back to showing the window.
+                    if self.tray.is_none() && self.launch.start_hidden {
+                        self.launch.start_hidden = false;
+                        self.add_log("System tray is unavailable; showing the window instead.");
+                        return Task::batch([
+                            window::set_mode(id, window::Mode::Windowed),
+                            window::gain_focus(id),
+                        ]);
+                    }
+                }
+                Task::none()
+            }
+            Message::WindowCloseRequested(id) => {
+                self.window_id = Some(id);
+                if self.pending_quit {
+                    return window::close(id);
+                }
+                match close_behavior(self.tray.is_some(), self.config.minimize_to_tray_on_close) {
+                    CloseBehavior::HideToTray => self.hide_window(id),
+                    CloseBehavior::Exit => self.request_quit(),
+                }
+            }
+            Message::TrayAction(action) => match action {
+                tray::TrayAction::Show => self.show_window(),
+                tray::TrayAction::Quit => self.request_quit(),
+            },
+            Message::AutoUpdateDue => {
+                // One-shot: never schedule or evaluate it twice.
+                if self.auto_update_handled {
+                    return Task::none();
+                }
+                self.auto_update_handled = true;
+                if !self.launch.autostart_launch || !self.config.auto_update_on_startup {
+                    return Task::none();
+                }
+                if self.is_running {
+                    self.add_log(
+                        "Startup auto-update skipped because an update is already running.",
+                    );
+                    return Task::none();
+                }
+                if self.pending_quit {
+                    return Task::none();
+                }
+                self.add_log("Startup auto-update is due; starting enabled projects.");
+                let enabled: Vec<&ProjectRow> =
+                    self.projects.iter().filter(|row| row.enabled).collect();
+                let targets = Self::tasks_from(&enabled);
+                self.start_run(targets, "startup")
+            }
             Message::WorkerProgress(event) => match &event {
                 WorkerEvent::ProjectStarted { name, path } => {
                     if self.row_mut(path).is_none() {
@@ -878,7 +1209,12 @@ impl App {
                         "Run finished"
                     };
                     self.status_message = format!("{prefix}: {}", summary.describe());
-                    self.run_side_effects(&event)
+                    let side_effects = self.run_side_effects(&event);
+                    if self.pending_quit {
+                        self.pending_quit = false;
+                        return Task::batch([side_effects, self.close_window()]);
+                    }
+                    side_effects
                 }
             },
             Message::WorkerFinished(result) => {
@@ -886,6 +1222,10 @@ impl App {
                     self.is_running = false;
                     self.add_log(&format!("Update runner error: {err}"));
                     self.status_message = "Update runner error; see log.".to_string();
+                }
+                if self.pending_quit {
+                    self.pending_quit = false;
+                    return self.close_window();
                 }
                 Task::none()
             }
@@ -911,28 +1251,43 @@ impl App {
     }
 
     fn view(&self) -> Element<'_, Message> {
-        let mut content = column![
-            row![
-                text("SVN Update Assistant").size(22),
-                text(self.status_message.clone())
-                    .width(Length::Fill)
-                    .align_x(Right),
-            ]
-            .spacing(12)
-            .align_y(Alignment::Center),
-            self.toolbar_view(),
-            self.parents_view(),
-            self.projects_view(),
+        // The header stays visible on both pages so the run status (and
+        // Stop, while running) is reachable from Settings too.
+        let mut header = row![
+            text("SVN Update Assistant").size(22),
+            text(self.status_message.clone())
+                .width(Length::Fill)
+                .align_x(Right),
         ]
-        .spacing(10)
-        .padding(14);
-
-        if self.show_settings {
-            content = content.push(self.settings_view());
+        .spacing(12)
+        .align_y(Alignment::Center);
+        if self.is_running {
+            header = header.push(button(text("Stop")).on_press(Message::Stop).padding(8));
         }
-        content = content
-            .push(self.log_view())
-            // Credit footer: who built this and where the project lives.
+
+        let mut content = column![header, self.nav_view()].spacing(12).padding(16);
+
+        content = match self.page {
+            Page::Projects => {
+                // Toolbar actions are replaced by the header Stop while a
+                // run is active. The log panel lives only on this page,
+                // below the project table.
+                let mut page = content;
+                if !self.is_running {
+                    page = page.push(self.toolbar_view());
+                }
+                page.push(self.parents_view())
+                    .push(self.projects_view())
+                    .push(self.log_view())
+            }
+            // Settings owns the full page height and scrolls internally;
+            // no log panel competes for space here.
+            Page::Settings => content.push(self.settings_view()),
+        };
+
+        // Credit footer: who built this and where the project lives.
+        // Shown on both pages.
+        content
             .push(
                 column![
                     text("Developed by Ardi Putra — all code written with AI assistance")
@@ -947,49 +1302,54 @@ impl App {
                 .width(Length::Fill)
                 .align_x(Alignment::Center)
                 .spacing(2),
-            );
-        content.into()
+            )
+            .into()
     }
 
-    /// Toolbar row: folder/rescan/update actions, or Stop while running.
-    fn toolbar_view(&self) -> Element<'_, Message> {
-        let mut buttons: Row<'_, Message> = row![].spacing(8);
-        if self.is_running {
-            buttons = buttons.push(button(text("Stop")).on_press(Message::Stop).padding(8));
-        } else {
-            buttons = buttons
-                .push(
-                    button(text("Add Parent Folder"))
-                        .on_press(Message::AddParentFolder)
-                        .padding(8),
-                )
-                .push(
-                    button(text("Add Folder"))
-                        .on_press(Message::AddStandaloneFolder)
-                        .padding(8),
-                )
-                .push(button(text("Rescan")).on_press(Message::Rescan).padding(8))
-                .push(
-                    button(text("Update All"))
-                        .on_press(Message::UpdateAll)
-                        .padding(8),
-                )
-                .push(
-                    button(text("Update Selected"))
-                        .on_press(Message::UpdateSelected)
-                        .padding(8),
-                );
+    /// Projects/Settings tab row below the header.
+    fn nav_view(&self) -> Element<'_, Message> {
+        row![
+            self.page_tab("Projects", Page::Projects),
+            self.page_tab("Settings", Page::Settings),
+        ]
+        .spacing(8)
+        .align_y(Alignment::Center)
+        .into()
+    }
+
+    /// One navigation tab. The active page uses the primary button style
+    /// so the current page is recognizable from either page.
+    fn page_tab(&self, label: &'static str, page: Page) -> Element<'_, Message> {
+        let mut tab = button(text(label))
+            .on_press(Message::PageSelected(page))
+            .padding([8, 16]);
+        if self.page == page {
+            tab = tab.style(button::primary);
         }
-        buttons = buttons.push(
-            button(text(if self.show_settings {
-                "Hide Settings"
-            } else {
-                "Settings"
-            }))
-            .on_press(Message::ToggleSettings)
-            .padding(8),
-        );
-        buttons.into()
+        tab.into()
+    }
+
+    /// Toolbar row: folder/rescan/update actions. Shown only while idle;
+    /// while running, the header Stop button replaces these actions and
+    /// page navigation is handled by the tabs above.
+    fn toolbar_view(&self) -> Element<'_, Message> {
+        row![
+            button(text("Add Parent Folder"))
+                .on_press(Message::AddParentFolder)
+                .padding(8),
+            button(text("Add Folder"))
+                .on_press(Message::AddStandaloneFolder)
+                .padding(8),
+            button(text("Rescan")).on_press(Message::Rescan).padding(8),
+            button(text("Update All"))
+                .on_press(Message::UpdateAll)
+                .padding(8),
+            button(text("Update Selected"))
+                .on_press(Message::UpdateSelected)
+                .padding(8),
+        ]
+        .spacing(8)
+        .into()
     }
 
     /// Configured parent folders and individually added folders, each with
@@ -1137,7 +1497,8 @@ impl App {
         .into()
     }
 
-    /// Settings panel: TortoiseProc path, notifications, webhook, retention.
+    /// Settings page: TortoiseProc path, notifications, webhook, log
+    /// retention, and startup/tray options. Owns the full page height.
     fn settings_view(&self) -> Element<'_, Message> {
         let tortoise_found = self.config.tortoise_proc_path.is_file();
         let found_text: Element<'_, Message> = if tortoise_found {
@@ -1160,8 +1521,8 @@ impl App {
         .placeholder("Notification mode")
         .width(220);
 
-        column![
-            text("Settings").size(17),
+        let settings = column![
+            section_heading("Settings"),
             row![
                 text("TortoiseProc.exe path:").width(190),
                 text_input(
@@ -1182,7 +1543,9 @@ impl App {
             row![
                 text("Notifications:").width(190),
                 mode_picker,
-                text("Controls the toast for finished projects and runs.").size(13),
+                text("Controls the toast for finished projects and runs.")
+                    .size(13)
+                    .style(|_theme| muted_text_style()),
             ]
             .spacing(8)
             .align_y(Alignment::Center),
@@ -1222,13 +1585,73 @@ impl App {
                     .on_submit(Message::RetentionSubmitted)
                     .width(90)
                     .padding(6),
-                text("Older daily log files are deleted automatically.").size(13),
+                text("Older daily log files are deleted automatically.")
+                    .size(13)
+                    .style(|_theme| muted_text_style()),
+            ]
+            .spacing(8)
+            .align_y(Alignment::Center),
+            section_heading("Startup and tray"),
+            row![
+                checkbox(self.config.auto_start)
+                    .label("Start with Windows")
+                    .on_toggle(Message::AutoStartToggled)
+                    .size(17),
+                text("Adds the app to Task Manager > Startup apps.")
+                    .size(13)
+                    .style(|_theme| muted_text_style()),
+            ]
+            .spacing(12)
+            .align_y(Alignment::Center),
+            row![
+                checkbox(self.config.start_minimized)
+                    .label("Start minimized")
+                    .on_toggle(Message::StartMinimizedToggled)
+                    .size(17),
+                text("Opens hidden in the system tray.")
+                    .size(13)
+                    .style(|_theme| muted_text_style()),
+            ]
+            .spacing(12)
+            .align_y(Alignment::Center),
+            row![
+                checkbox(self.config.minimize_to_tray_on_close)
+                    .label("Minimize to tray on close")
+                    .on_toggle(Message::MinimizeToTrayToggled)
+                    .size(17),
+                text("Closing the window keeps the app available in the tray.")
+                    .size(13)
+                    .style(|_theme| muted_text_style()),
+            ]
+            .spacing(12)
+            .align_y(Alignment::Center),
+            row![
+                checkbox(self.config.auto_update_on_startup)
+                    .label("Auto-update on startup")
+                    .on_toggle(Message::AutoUpdateOnStartupToggled)
+                    .size(17),
+                text("Runs enabled projects 60 seconds after a Windows startup launch.")
+                    .size(13)
+                    .style(|_theme| muted_text_style()),
+            ]
+            .spacing(12)
+            .align_y(Alignment::Center),
+            row![
+                text("System tray:").width(190),
+                if self.tray.is_some() {
+                    text("Active")
+                } else {
+                    text("Unavailable; closing the window exits the app.")
+                        .style(|_theme| error_text_style())
+                },
             ]
             .spacing(8)
             .align_y(Alignment::Center),
         ]
-        .spacing(8)
-        .into()
+        .spacing(10);
+        // The Settings page owns the full window height (no log panel
+        // competes for space here), so it simply fills and scrolls.
+        scrollable(settings).height(Length::Fill).into()
     }
 
     /// Bottom log panel with Copy/Export/Clear and stick-to-bottom scroll.
@@ -1266,6 +1689,29 @@ impl App {
         .spacing(6)
         .into()
     }
+}
+
+/// Bridges the tray action receiver into the Iced subscription runtime.
+///
+/// The returned stream stays alive for the app lifetime; tray-icon's blocking
+/// global receivers are drained by `tray::spawn_event_forwarder`.
+fn tray_action_stream() -> impl iced::futures::Stream<Item = tray::TrayAction> + Send + 'static {
+    iced::stream::channel(
+        16,
+        |mut output: iced::futures::channel::mpsc::Sender<tray::TrayAction>| async move {
+            let mut receiver = tray::spawn_event_forwarder();
+            while let Some(action) = receiver.recv().await {
+                if output.send(action).await.is_err() {
+                    break;
+                }
+            }
+        },
+    )
+}
+
+/// Consistent heading text for a Settings page section.
+fn section_heading(label: &str) -> Element<'_, Message> {
+    text(label.to_string()).size(16).into()
 }
 
 /// Muted gray text style used for secondary information (credit footer).
@@ -1530,6 +1976,179 @@ mod tests {
     }
 
     #[test]
+    fn startup_settings_persist_and_registry_failure_reverts() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = test_app(dir.path());
+        app.autostart_sync = |_| Ok(());
+
+        let _ = app.update(Message::AutoStartToggled(true));
+        let _ = app.update(Message::StartMinimizedToggled(true));
+        let _ = app.update(Message::MinimizeToTrayToggled(true));
+        let _ = app.update(Message::AutoUpdateOnStartupToggled(true));
+        assert!(app.config.auto_start);
+        assert!(app.config.start_minimized);
+        assert!(app.config.minimize_to_tray_on_close);
+        assert!(app.config.auto_update_on_startup);
+        let reloaded = AppConfig::load_from(&app.config_path).unwrap();
+        assert!(reloaded.auto_start);
+        assert!(reloaded.start_minimized);
+        assert!(reloaded.minimize_to_tray_on_close);
+        assert!(reloaded.auto_update_on_startup);
+
+        // A failed registry write must keep the previous setting and disk
+        // state, so the checkbox visibly reverts instead of lying.
+        app.autostart_sync = |_| Err("access denied".to_string());
+        let _ = app.update(Message::AutoStartToggled(false));
+        assert!(app.config.auto_start);
+        assert!(AppConfig::load_from(&app.config_path).unwrap().auto_start);
+        assert!(app.log_store.text().contains("access denied"));
+        let _ = app.view();
+    }
+
+    #[test]
+    fn close_behavior_requires_both_tray_and_setting() {
+        assert_eq!(close_behavior(true, true), CloseBehavior::HideToTray);
+        assert_eq!(close_behavior(false, true), CloseBehavior::Exit);
+        assert_eq!(close_behavior(true, false), CloseBehavior::Exit);
+        assert_eq!(close_behavior(false, false), CloseBehavior::Exit);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn close_to_tray_hides_and_logs_the_hint_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = test_app(dir.path());
+        app.tray = Some(tray::Tray::test_stub());
+        app.config.minimize_to_tray_on_close = true;
+
+        let _ = app.update(Message::WindowCloseRequested(window::Id::unique()));
+        assert!(app.tray_hint_shown);
+        assert!(!app.pending_quit);
+        assert!(app
+            .log_store
+            .text()
+            .contains("Minimized to the system tray"));
+
+        // The hint is session-only: a second hide must not duplicate it.
+        let _ = app.update(Message::WindowCloseRequested(window::Id::unique()));
+        assert_eq!(
+            app.log_store
+                .text()
+                .matches("Minimized to the system tray")
+                .count(),
+            1
+        );
+    }
+
+    #[test]
+    fn close_while_running_cancels_then_quits_after_run_finished() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = test_app(dir.path());
+        app.config.tortoise_proc_path = std::env::current_exe().unwrap();
+        app.config.minimize_to_tray_on_close = true;
+
+        let _ = app.update(Message::UpdateAll);
+        assert!(app.is_running);
+        let _ = app.update(Message::WindowCloseRequested(window::Id::unique()));
+        assert!(app.pending_quit);
+        assert!(app.cancel_flag.load(Ordering::SeqCst));
+
+        let _ = app.update(Message::WorkerProgress(WorkerEvent::RunFinished {
+            summary: runner::RunSummary::default(),
+            cancelled: true,
+            started_at: "2026-12-14T09:00:00+07:00".to_string(),
+            finished_at: "2026-12-14T09:00:01+07:00".to_string(),
+            duration_ms: 1000,
+        }));
+        assert!(!app.pending_quit);
+        assert!(!app.is_running);
+    }
+
+    #[test]
+    fn hidden_start_without_tray_reopens_the_window() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = test_app(dir.path());
+        app.launch.start_hidden = true;
+
+        let _ = app.update(Message::WindowIdDiscovered(Some(window::Id::unique())));
+        assert!(!app.launch.start_hidden);
+        assert!(app.log_store.text().contains("showing the window instead"));
+    }
+
+    /// Builds an app that looks like a Windows autostart launch with a valid
+    /// executable and the auto-update option enabled.
+    fn startup_app(root: &Path) -> App {
+        let mut app = test_app(root);
+        app.config.tortoise_proc_path = std::env::current_exe().unwrap();
+        app.tortoise_path_text = app.config.tortoise_proc_path.display().to_string();
+        app.launch = LaunchOptions {
+            autostart_launch: true,
+            start_hidden: true,
+        };
+        app.config.auto_update_on_startup = true;
+        app
+    }
+
+    #[test]
+    fn auto_update_runs_enabled_projects_after_an_autostart_launch() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = startup_app(dir.path());
+        let beta_path = row_named(&app, "Beta").path.clone();
+        let _ = app.update(Message::ToggleProjectEnabled(beta_path, false));
+
+        let _ = app.update(Message::AutoUpdateDue);
+        assert!(app.auto_update_handled);
+        assert!(app.is_running);
+        assert_eq!(app.run_trigger, "startup");
+        assert!(app
+            .log_store
+            .text()
+            .contains("Update started for 1 project(s)"));
+    }
+
+    #[test]
+    fn manual_launch_never_auto_updates() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = test_app(dir.path());
+        app.config.tortoise_proc_path = std::env::current_exe().unwrap();
+        app.config.auto_update_on_startup = true;
+
+        let _ = app.update(Message::AutoUpdateDue);
+        assert!(app.auto_update_handled, "the one-shot still settles");
+        assert!(!app.is_running, "manual launch must not start a run");
+    }
+
+    #[test]
+    fn auto_update_gate_skips_disabled_running_and_quitting_states() {
+        let dir = tempfile::tempdir().unwrap();
+
+        let mut disabled = startup_app(dir.path());
+        disabled.config.auto_update_on_startup = false;
+        let _ = disabled.update(Message::AutoUpdateDue);
+        assert!(!disabled.is_running);
+
+        let mut running = startup_app(dir.path());
+        let _ = running.update(Message::UpdateAll);
+        assert!(running.is_running);
+        let _ = running.update(Message::AutoUpdateDue);
+        assert!(running.is_running);
+        assert!(running
+            .log_store
+            .text()
+            .contains("skipped because an update is already running"));
+
+        let mut quitting = startup_app(dir.path());
+        quitting.pending_quit = true;
+        let _ = quitting.update(Message::AutoUpdateDue);
+        assert!(!quitting.is_running);
+
+        let mut repeated = startup_app(dir.path());
+        repeated.auto_update_handled = true;
+        let _ = repeated.update(Message::AutoUpdateDue);
+        assert!(!repeated.is_running);
+    }
+
+    #[test]
     fn clear_log_empties_panel_but_keeps_daily_file() {
         let dir = tempfile::tempdir().unwrap();
         let mut app = test_app(dir.path());
@@ -1566,14 +2185,34 @@ mod tests {
     }
 
     #[test]
+    fn page_selection_defaults_to_projects_and_switches_pages() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = test_app(dir.path());
+        assert_eq!(app.page, Page::Projects);
+
+        let _ = app.update(Message::PageSelected(Page::Settings));
+        assert_eq!(app.page, Page::Settings);
+        let _ = app.view();
+
+        // Re-selecting the active page is a harmless no-op.
+        let _ = app.update(Message::PageSelected(Page::Settings));
+        assert_eq!(app.page, Page::Settings);
+
+        let _ = app.update(Message::PageSelected(Page::Projects));
+        assert_eq!(app.page, Page::Projects);
+        let _ = app.view();
+    }
+
+    #[test]
     fn view_constructs_for_empty_populated_and_settings_states() {
         let dir = tempfile::tempdir().unwrap();
         let mut app = test_app(dir.path());
 
         let _ = app.view();
-        let _ = app.update(Message::ToggleSettings);
+        let _ = app.update(Message::PageSelected(Page::Settings));
         let _ = app.view();
-        let _ = app.update(Message::ToggleSettings);
+        let _ = app.update(Message::PageSelected(Page::Projects));
+        let _ = app.view();
 
         // A completely empty app (no parents) must render its empty state.
         let empty = App::new_with(

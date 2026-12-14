@@ -24,6 +24,10 @@ rfd = { version = "0.17", default-features = false }
 
 [target.'cfg(windows)'.dependencies]
 tauri-winrt-notification = "0.8"
+# System tray icon + Show/Quit menu for the resident mode.
+tray-icon = { version = "0.24", default-features = false }
+# Per-user HKCU Run entry for "Start with Windows" (no admin rights).
+winreg = "0.56"
 
 [dev-dependencies]
 tempfile = "3"
