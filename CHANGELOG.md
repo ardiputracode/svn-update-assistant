@@ -2,6 +2,17 @@
 
 All notable changes to this project are documented here.
 
+## 0.3.0 - 2026-12-15
+
+### Added
+
+- Uninstaller opt-in for user data (`installer/svn-update-assistant.iss`):
+  uninstalling now asks whether to also delete `config.json` and the
+  daily logs from AppData. The checkbox is unticked by default (and
+  silent uninstall never asks), so user data is kept unless the user
+  opts in; when ticked, the whole `%APPDATA%\svn-update-assistant`
+  folder is removed. The app's autostart entry is still always removed.
+
 ## 0.2.5 - 2026-12-15
 
 ### Fixed

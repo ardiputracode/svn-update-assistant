@@ -8,7 +8,7 @@
 ; the user's AppData folder. Silent uninstall keeps them.
 
 #ifndef AppVersion
-  #define AppVersion "0.2.5"
+  #define AppVersion "0.3.0"
 #endif
 #define MyAppName "SVN Update Assistant"
 #define MyAppExeName "svn-update-assistant.exe"
