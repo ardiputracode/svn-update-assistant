@@ -183,13 +183,22 @@ end;
 // started from an autostart launch); the interactive [Run] entry is skipped
 // in silent mode, so without this step the app would stay closed after
 // updating. Manual Setup runs pass neither parameter and are unaffected.
+// Whether the Setup command line carries /<Name> (the in-app updater
+// passes /RELAUNCH=1, and /MINIMIZED=1 for an autostart launch). Inno
+// Setup has no command-line-parameter lookup function, so the raw
+// command line is searched instead.
+function HasCmdLineParam(const Name: String): Boolean;
+begin
+  Result := Pos('/' + Uppercase(Name), Uppercase(CmdLine())) > 0;
+end;
+
 procedure CurStepChanged(CurStep: TSetupStep);
 var
   ResultCode: Integer;
 begin
-  if (CurStep = ssPostInstall) and (CmdLineParam('RELAUNCH') <> '') then
+  if (CurStep = ssPostInstall) and HasCmdLineParam('RELAUNCH') then
   begin
-    if CmdLineParam('MINIMIZED') <> '' then
+    if HasCmdLineParam('MINIMIZED') then
       Exec(ExpandConstant('{app}\{#MyAppExeName}'), '--minimized', '', SW_SHOW, ewNoWait, ResultCode)
     else
       Exec(ExpandConstant('{app}\{#MyAppExeName}'), '', '', SW_SHOW, ewNoWait, ResultCode);
