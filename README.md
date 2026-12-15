@@ -94,7 +94,7 @@ The downloaded executable is verified against `SHA256SUMS.txt` before it replace
 
 ### Uninstalling
 
-Use the uninstaller in **Windows Settings > Apps** or the install folder's `unins000.exe`. It removes the program files, shortcuts, and the app's Windows autostart entry, but keeps `config.json` and the daily logs. Delete `%APPDATA%\svn-update-assistant\` to remove those as well.
+Use the uninstaller in **Windows Settings > Apps** or the install folder's `unins000.exe`. It removes the program files, shortcuts, and the app's Windows autostart entry. During uninstall you can also tick **Also delete configuration and logs** (unticked by default) to permanently remove `config.json` and the daily logs from AppData; leave it unticked to keep them for a future installation. Silent uninstall always keeps them.
 
 ## Usage
 

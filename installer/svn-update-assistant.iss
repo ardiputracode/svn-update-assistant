@@ -3,8 +3,9 @@
 ; folder (no administrator rights), creating Start Menu and optional desktop
 ; shortcuts, registering the uninstaller, and showing the custom app icon.
 ; Flow: Built by installer/build-installer.ps1 (locally and in CI). Uninstall
-; removes the app-owned HKCU Run value; config.json and daily logs in the
-; user's AppData folders are intentionally kept.
+; removes the app-owned HKCU Run value and, only when the user ticks the
+; opt-in checkbox in the uninstall prompt, config.json and daily logs in
+; the user's AppData folder. Silent uninstall keeps them.
 
 #ifndef AppVersion
   #define AppVersion "0.2.5"
@@ -62,11 +63,100 @@ Filename: "{app}\{#MyAppExeName}"; Description: "Launch SVN Update Assistant"; F
 ; No uninstall-run entries: the HKCU Run cleanup lives in [Code] below.
 
 [Code]
+var
+  DeleteUserDataOnUninstall: Boolean;
+
+// Asks, before uninstalling starts, whether config.json and the daily
+// logs in AppData should also be deleted. The opt-in checkbox is left
+// unticked by default, so user data is kept unless the user ticks it.
+// Cancelling this prompt aborts the uninstall. Silent uninstall never
+// shows the prompt and always keeps the user data.
+function InitializeUninstall: Boolean;
+var
+  Form: TSetupForm;
+  Description: TNewStaticText;
+  CheckBox: TNewCheckBox;
+  UninstallButton: TNewButton;
+  CancelButton: TNewButton;
+  ButtonWidth: Integer;
+  Choice: Integer;
+begin
+  Result := True;
+  DeleteUserDataOnUninstall := False;
+
+  // Never delete user data without asking: skip the prompt when silent.
+  if UninstallSilent then
+    Exit;
+
+  Form := CreateCustomForm(420, 180, False, True);
+  try
+    Form.Caption := 'Uninstall SVN Update Assistant';
+
+    Description := TNewStaticText.Create(Form);
+    Description.Parent := Form;
+    Description.Left := ScaleX(12);
+    Description.Top := ScaleY(12);
+    Description.Width := Form.ClientWidth - ScaleX(24);
+    Description.AutoSize := False;
+    Description.WordWrap := True;
+    Description.Caption := 'Your configuration and logs are stored in AppData. '
+      + 'Tick the box below to permanently delete them as part of the uninstall. '
+      + 'Leave it unticked to keep them for a future installation.';
+    Description.AdjustHeight;
+
+    CheckBox := TNewCheckBox.Create(Form);
+    CheckBox.Parent := Form;
+    CheckBox.Left := ScaleX(12);
+    CheckBox.Top := Description.Top + Description.Height + ScaleY(12);
+    CheckBox.Width := Form.ClientWidth - ScaleX(24);
+    CheckBox.Height := ScaleY(17);
+    CheckBox.Caption := 'Also delete configuration and logs';
+    CheckBox.Checked := False;
+
+    UninstallButton := TNewButton.Create(Form);
+    UninstallButton.Parent := Form;
+    UninstallButton.Caption := 'Uninstall';
+    UninstallButton.ModalResult := mrOk;
+    UninstallButton.Default := True;
+
+    CancelButton := TNewButton.Create(Form);
+    CancelButton.Parent := Form;
+    CancelButton.Caption := 'Cancel';
+    CancelButton.ModalResult := mrCancel;
+    CancelButton.Cancel := True;
+
+    ButtonWidth := Form.CalculateButtonWidth([UninstallButton.Caption, CancelButton.Caption]);
+    UninstallButton.Width := ButtonWidth;
+    CancelButton.Width := ButtonWidth;
+    UninstallButton.Height := ScaleY(23);
+    CancelButton.Height := ScaleY(23);
+    CancelButton.Left := Form.ClientWidth - ScaleX(12) - ButtonWidth;
+    CancelButton.Top := Form.ClientHeight - ScaleY(23 + 12);
+    UninstallButton.Left := CancelButton.Left - ScaleX(6) - ButtonWidth;
+    UninstallButton.Top := CancelButton.Top;
+
+    Form.ActiveControl := CheckBox;
+
+    Choice := Form.ShowModal();
+    Result := Choice = mrOk;
+    if Result then
+      DeleteUserDataOnUninstall := CheckBox.Checked;
+  finally
+    Form.Free();
+  end;
+end;
+
 procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
 begin
   if CurUninstallStep = usPostUninstall then
   begin
-    // Remove only this app's autostart value; config.json and logs stay.
+    // Always remove only this app's autostart value.
     RegDeleteValue(HKEY_CURRENT_USER, 'Software\Microsoft\Windows\CurrentVersion\Run', 'SVN Update Assistant');
+
+    // Delete config and logs only when the user opted in at the
+    // uninstall prompt. Both live in the Roaming AppData folder:
+    // dirs::config_dir() and dirs::data_dir() resolve there on Windows.
+    if DeleteUserDataOnUninstall then
+      DelTree(ExpandConstant('{userappdata}') + '\svn-update-assistant', True, True, True);
   end;
 end;
