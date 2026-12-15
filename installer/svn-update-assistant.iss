@@ -7,7 +7,7 @@
 ; user's AppData folders are intentionally kept.
 
 #ifndef AppVersion
-  #define AppVersion "0.2.0"
+  #define AppVersion "0.2.5"
 #endif
 #define MyAppName "SVN Update Assistant"
 #define MyAppExeName "svn-update-assistant.exe"

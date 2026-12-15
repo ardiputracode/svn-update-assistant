@@ -2,6 +2,19 @@
 
 All notable changes to this project are documented here.
 
+## 0.2.5 - 2026-12-15
+
+### Fixed
+
+- App update check always failed with HTTP 403: GitHub's edge rejects any
+  User-Agent containing "svn", including the app's own product name. The
+  updater now sends `UpdateAssistant/<version>`, and a failed check logs a
+  snippet of GitHub's response body so the rejection reason is visible.
+- Tray and title-bar icon rendered as scrambled static: regenerated
+  `assets/icon.ico` (derived from `assets/app.ico`) and pinned the exact
+  brand pixels — navy background, orange folder, teal turtle — in
+  regression tests so a scrambled derivation cannot pass silently again.
+
 ## 0.2.0 - 2026-12-15
 
 ### Added
