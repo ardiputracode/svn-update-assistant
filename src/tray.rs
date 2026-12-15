@@ -4,7 +4,8 @@
  * embedded icon, and mapping tray clicks plus menu events to plain
  * `TrayAction`s. The module has no Iced dependency.
  * Flow: `main.rs` owns a `Tray` for the app lifetime (dropping it removes the
- * icon) and runs `spawn_event_forwarder` inside an Iced subscription. The
+ * icon, decoded from `assets/icon.ico` by `icon.rs`) and runs
+ * `spawn_event_forwarder` inside an Iced subscription. The
  * forwarder threads block on tray-icon's global receivers and send actions
  * into a tokio channel.
  */
@@ -20,8 +21,8 @@ pub enum TrayAction {
     Quit,
 }
 
-/// The embedded ICO used for the tray icon.
-const ICON_BYTES: &[u8] = include_bytes!("../assets/icon.ico");
+/// The embedded ICO used for the tray icon (decoded by `icon.rs`).
+const ICON_BYTES: &[u8] = crate::icon::ICON_BYTES;
 
 /// Owns the live tray icon; dropping it removes the icon from the tray.
 #[cfg(windows)]
@@ -79,7 +80,7 @@ impl Tray {
 /// Builds the tray icon from the embedded ICO bytes.
 #[cfg(windows)]
 fn load_icon() -> Result<tray_icon::Icon, String> {
-    let (rgba, width, height) = decode_ico_rgba(ICON_BYTES)?;
+    let (rgba, width, height) = crate::icon::decode_ico_rgba(ICON_BYTES)?;
     tray_icon::Icon::from_rgba(rgba, width, height)
         .map_err(|err| format!("Invalid tray icon: {err}"))
 }
@@ -159,113 +160,9 @@ pub fn spawn_event_forwarder() -> tokio::sync::mpsc::UnboundedReceiver<TrayActio
     tokio::sync::mpsc::unbounded_channel().1
 }
 
-/// Decodes a 32-bpp uncompressed ICO frame into RGBA pixels.
-///
-/// Only the format of the embedded asset is supported: one frame,
-/// `BITMAPINFOHEADER`, no compression or palette. Keeping the decoder here
-/// avoids writing the icon to disk and avoids another image dependency.
-fn decode_ico_rgba(bytes: &[u8]) -> Result<(Vec<u8>, u32, u32), String> {
-    if bytes.len() < 22 || bytes[0] != 0 || bytes[1] != 0 || bytes[2] != 1 || bytes[3] != 0 {
-        return Err("Icon bytes are not a valid ICO image.".to_string());
-    }
-    let count = u16::from_le_bytes([bytes[4], bytes[5]]);
-    if count == 0 {
-        return Err("Icon file contains no images.".to_string());
-    }
-
-    let entry = &bytes[6..22];
-    let width = if entry[0] == 0 {
-        256
-    } else {
-        u32::from(entry[0])
-    };
-    let height = if entry[1] == 0 {
-        256
-    } else {
-        u32::from(entry[1])
-    };
-    let bpp = u16::from_le_bytes([entry[6], entry[7]]);
-    let image_size = u32::from_le_bytes([entry[8], entry[9], entry[10], entry[11]]) as usize;
-    let offset = u32::from_le_bytes([entry[12], entry[13], entry[14], entry[15]]) as usize;
-    let end = offset
-        .checked_add(image_size)
-        .ok_or_else(|| "Icon image offset overflows.".to_string())?;
-    if bpp != 32 || image_size < 40 || end > bytes.len() {
-        return Err("Unsupported icon image; expected 32-bpp ICO data.".to_string());
-    }
-
-    let dib = &bytes[offset..end];
-    let header_size = u32::from_le_bytes([dib[0], dib[1], dib[2], dib[3]]) as usize;
-    let dib_width = i32::from_le_bytes([dib[4], dib[5], dib[6], dib[7]]);
-    let dib_height = i32::from_le_bytes([dib[8], dib[9], dib[10], dib[11]]);
-    let planes = u16::from_le_bytes([dib[12], dib[13]]);
-    let dib_bpp = u16::from_le_bytes([dib[14], dib[15]]);
-    let compression = u32::from_le_bytes([dib[16], dib[17], dib[18], dib[19]]);
-    if header_size < 40
-        || header_size > image_size
-        || planes != 1
-        || dib_bpp != 32
-        || compression != 0
-        || dib_width != width as i32
-        || dib_height != (height * 2) as i32
-    {
-        return Err("Unsupported icon header; expected one uncompressed frame.".to_string());
-    }
-
-    let pixel_size = (width as usize)
-        .checked_mul(height as usize)
-        .and_then(|pixels| pixels.checked_mul(4))
-        .ok_or_else(|| "Icon dimensions are too large.".to_string())?;
-    let pixel_offset = offset + header_size;
-    let pixel_end = pixel_offset
-        .checked_add(pixel_size)
-        .ok_or_else(|| "Icon pixel offset overflows.".to_string())?;
-    if pixel_end > bytes.len() {
-        return Err("Icon pixel data is truncated.".to_string());
-    }
-
-    let mut rgba = vec![0u8; pixel_size];
-    let row_bytes = width as usize * 4;
-    for y in 0..height as usize {
-        // ICO stores BGRA rows bottom-up; convert to top-down RGBA.
-        let src_row = pixel_offset + (height as usize - 1 - y) * row_bytes;
-        let dst_row = y * row_bytes;
-        for x in 0..width as usize {
-            let src = src_row + x * 4;
-            let dst = dst_row + x * 4;
-            rgba[dst] = bytes[src + 2];
-            rgba[dst + 1] = bytes[src + 1];
-            rgba[dst + 2] = bytes[src];
-            rgba[dst + 3] = bytes[src + 3];
-        }
-    }
-    Ok((rgba, width, height))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn embedded_icon_decodes_to_a_32px_rgba_frame() {
-        let (rgba, width, height) = decode_ico_rgba(ICON_BYTES).unwrap();
-        assert_eq!((width, height), (32, 32));
-        assert_eq!(rgba.len(), 32 * 32 * 4);
-        assert!(
-            rgba.chunks_exact(4).any(|pixel| pixel[3] == 255),
-            "icon must contain opaque pixels"
-        );
-        assert!(
-            rgba.chunks_exact(4).any(|pixel| pixel[3] == 0),
-            "rounded corners must stay transparent"
-        );
-    }
-
-    #[test]
-    fn decode_rejects_non_ico_and_truncated_data() {
-        assert!(decode_ico_rgba(b"not an icon").is_err());
-        assert!(decode_ico_rgba(&ICON_BYTES[..40]).is_err());
-    }
 
     #[cfg(windows)]
     #[test]

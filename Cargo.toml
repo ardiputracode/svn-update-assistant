@@ -1,6 +1,6 @@
 [package]
 name = "svn-update-assistant"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
 rust-version = "1.88"
 description = "Desktop GUI that sequentially updates first-level SVN working copies through TortoiseProc.exe"
@@ -18,9 +18,15 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 dirs = "6"
 chrono = "0.4"
-reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls", "stream"] }
 tokio = { version = "1", features = ["rt", "time", "macros", "sync", "process", "io-util"] }
 rfd = { version = "0.17", default-features = false }
+# App self-update: replace the running executable (installed or portable copy).
+self-replace = "1"
+# SHA-256 verification of downloaded updates (matches SHA256SUMS.txt).
+sha2 = "0.10"
+# Semantic-version comparison against the latest GitHub Release tag.
+semver = "1"
 
 [target.'cfg(windows)'.dependencies]
 tauri-winrt-notification = "0.8"
@@ -28,6 +34,10 @@ tauri-winrt-notification = "0.8"
 tray-icon = { version = "0.24", default-features = false }
 # Per-user HKCU Run entry for "Start with Windows" (no admin rights).
 winreg = "0.56"
+
+[build-dependencies]
+# Embeds the app icon and version information into the Windows executable.
+winresource = "0.1"
 
 [dev-dependencies]
 tempfile = "3"

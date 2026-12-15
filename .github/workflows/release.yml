@@ -1,0 +1,90 @@
+# Purpose: Publishing a tagged release with the portable exe, the one-click
+# installer, and SHA-256 checksums. Push a `v<version>` tag that matches
+# Cargo.toml (e.g. `v0.2.0`) to build and publish through GitHub Releases.
+
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    name: Build and publish release
+    runs-on: windows-latest
+    steps:
+      - name: Check out the tagged source
+        uses: actions/checkout@v4
+
+      - name: Install the Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Verify the tag matches the crate version
+        shell: pwsh
+        run: |
+          $cargoToml = Get-Content Cargo.toml -Raw
+          if ($cargoToml -notmatch '(?m)^version\s*=\s*"([^"]+)"') {
+            throw 'Cannot read the crate version from Cargo.toml.'
+          }
+          $expectedTag = "v$($Matches[1])"
+          if ($env:GITHUB_REF_NAME -ne $expectedTag) {
+            throw "Tag $($env:GITHUB_REF_NAME) does not match Cargo.toml version $($Matches[1]) (expected $expectedTag)."
+          }
+          Write-Output "Release version $($Matches[1]) verified."
+
+      - name: Run the test suite
+        run: cargo test --locked
+
+      - name: Build the release executable
+        run: cargo build --release --locked
+
+      - name: Install Inno Setup 6
+        shell: pwsh
+        run: choco install innosetup --no-progress -y
+
+      - name: Build the installer
+        shell: pwsh
+        run: ./installer/build-installer.ps1 -SkipCargoBuild
+
+      - name: Generate SHA256SUMS.txt
+        shell: pwsh
+        run: |
+          $cargoToml = Get-Content Cargo.toml -Raw
+          if ($cargoToml -notmatch '(?m)^version\s*=\s*"([^"]+)"') { throw 'Cannot read the crate version from Cargo.toml.' }
+          $version = $Matches[1]
+          $files = @(
+            'target\release\svn-update-assistant.exe',
+            "dist\SVN-Update-Assistant-Setup-$version.exe"
+          )
+          $lines = foreach ($file in $files) {
+            $hash = (Get-FileHash $file -Algorithm SHA256).Hash.ToLowerInvariant()
+            "$hash  $(Split-Path $file -Leaf)"
+          }
+          Set-Content -Path 'dist\SHA256SUMS.txt' -Value $lines -Encoding ascii
+          Get-Content 'dist\SHA256SUMS.txt'
+
+      - name: Publish the GitHub Release
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          $cargoToml = Get-Content Cargo.toml -Raw
+          if ($cargoToml -notmatch '(?m)^version\s*=\s*"([^"]+)"') { throw 'Cannot read the crate version from Cargo.toml.' }
+          $version = $Matches[1]
+          $tag = $env:GITHUB_REF_NAME
+          $assets = @(
+            'target\release\svn-update-assistant.exe',
+            "dist\SVN-Update-Assistant-Setup-$version.exe",
+            'dist\SHA256SUMS.txt'
+          )
+          gh release view $tag --repo $env:GITHUB_REPOSITORY *> $null
+          if ($LASTEXITCODE -eq 0) {
+            gh release upload $tag @assets --clobber --repo $env:GITHUB_REPOSITORY
+          } else {
+            gh release create $tag @assets --repo $env:GITHUB_REPOSITORY --title "SVN Update Assistant $version" --generate-notes --verify-tag
+          }
+          if ($LASTEXITCODE -ne 0) { throw "Publishing the release failed with exit code $LASTEXITCODE." }

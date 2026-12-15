@@ -1,5 +1,7 @@
 # SVN Update Assistant
 
+<p align="center"><img src="assets/logo.png" width="160" alt="SVN Update Assistant logo"></p>
+
 > **Simplify and Automate SVN Updates.**
 
 Update all your SVN working copies with a single double-click. SVN Update Assistant walks through every project folder in a parent directory and runs a TortoiseSVN update on each one, so you no longer have to open, right-click, and wait for every project by hand.
@@ -15,6 +17,8 @@ Update all your SVN working copies with a single double-click. SVN Update Assist
 - **Optional auto-start:** can run automatically every time you log in to Windows
 - **System tray residency (desktop app):** keep the app running in the tray, reopen it from the tray icon, and quit explicitly
 - **Startup auto-update (desktop app):** after a Windows autostart launch, update only the enabled projects once, 60 seconds after start
+- **One-click installer (desktop app):** per-user setup with Start Menu (and optional desktop) shortcut — no administrator rights needed
+- **App self-update (desktop app):** checks GitHub Releases shortly after start, verifies the download's SHA-256 checksum, and only installs after you click "Install update"
 
 ## Requirements
 
@@ -83,6 +87,16 @@ If TortoiseSVN is installed in a different location, edit this line at the top o
 set "TORTOISEPROC=C:\Program Files\TortoiseSVN\bin\TortoiseProc.exe"
 ```
 
+## Installation (desktop app)
+
+**Option 1 — installer (recommended):** download `SVN-Update-Assistant-Setup-<version>.exe` from [GitHub Releases](https://github.com/ardiputracode/svn-update-assistant/releases) and run it. It installs per user (no UAC/admin prompt) into your local Programs folder, adds a Start Menu shortcut (the desktop shortcut is optional), and adds an uninstall entry under **Settings > Apps**. Because the binaries are not code-signed yet, Windows SmartScreen may show a warning — choose **More info > Run anyway** if you downloaded the file from the official release page and verified its SHA-256 checksum in `SHA256SUMS.txt`.
+
+**Option 2 — portable:** download `svn-update-assistant.exe` from the same release page and run it from any writable folder. No installation is needed; your settings still live under `%APPDATA%\svn-update-assistant\`.
+
+**Updating:** the desktop app checks GitHub Releases 10 seconds after every launch (toggleable under **Settings > Updates**, or check manually with **Check now**). When a newer version exists you get a log line and a toast; nothing installs until you click **Install update**. The download is verified against `SHA256SUMS.txt` before the app replaces itself and relaunches, and installation is refused while an SVN update run is active. The batch file (`update-all-SVN.bat`) is never updated automatically.
+
+**Uninstalling:** use the uninstaller in **Settings > Apps** (or the install folder's `unins000.exe`). It removes the program files, shortcuts, and the app's Windows autostart entry, but keeps your `config.json` and daily logs so a later reinstall (or the portable exe) picks up where you left off. Delete `%APPDATA%\svn-update-assistant\` manually if you also want those gone.
+
 ## Desktop GUI (Rust + Iced)
 
 A native desktop app (`svn-update-assistant.exe`) implements the same workflow as the `.bat` file, with a project list, live log, notifications, and a webhook. The `.bat` file remains unchanged as a fallback.
@@ -113,6 +127,9 @@ cargo build --release   :: produces target\release\svn-update-assistant.exe
    - **Start minimized** opens the app hidden in the system tray on a normal launch.
    - **Minimize to tray on close** makes the window's X button hide the window instead of exiting. Use the tray menu's **Show** to reopen it and **Quit** to really exit. A left click or double click on the tray icon also shows the window.
    - **Auto-update on startup** updates the enabled projects 60 seconds after a Windows autostart launch only. Manual launches never auto-update, and quitting before the delay cancels it. The settings page reports whether the system tray is active.
+7. **App updates** live in the **Updates** section of the Settings page: the current version, an "Automatically check for app updates" toggle (on by default; checks GitHub Releases 10 seconds after start, failures are log-only), a **Check now** button, the check status, and **Install update** when a newer version is available. Installing is blocked while an SVN update run is active.
+
+> Note: this is the *app's own* self-update. "Auto-update on startup" above is the separate feature that updates your SVN projects after a Windows autostart launch.
 
 If the system tray cannot be created, the app logs a warning, never hides the window, and the X button keeps exiting normally. Quitting while an update is running cancels the run first and exits when the current update has stopped.
 
@@ -148,7 +165,7 @@ If the system tray cannot be created, the app logs a warning, never hides the wi
 
 `event` is `project_finished` or `run_finished` (the latter omits the project fields and reports `succeeded`/`failed`/`cancelled` for the whole run). `trigger` is `toolbar`, `selected`, `single project`, or `startup` (the delayed startup auto-update).
 
-**Tests:** `cargo test` runs the automated suite (config round-trips, scanning, sequential runner/cancel against a compiled stub executable, log retention, webhook delivery to a local receiver, tray icon decoding/menu mapping, autostart command comparison, and App state transitions for close-to-tray/quit/startup auto-update — no real working copy is ever updated). `cargo test send_real_toast_smoke -- --ignored --nocapture` shows a real Windows toast as a manual smoke check. `cargo test registry_sync_smoke -- --ignored --nocapture` writes and removes a test-only value under the real HKCU Run key as a manual autostart check.
+**Tests:** `cargo test` runs the automated suite (config round-trips, scanning, sequential runner/cancel against a compiled stub executable, log retention, webhook delivery to a local receiver, tray icon decoding/menu mapping, autostart command comparison, app update release parsing/version comparison/checksum verification/loopback download, and App state transitions for close-to-tray/quit/startup auto-update/app updates — no real working copy is ever updated). `cargo test send_real_toast_smoke -- --ignored --nocapture` shows a real Windows toast as a manual smoke check. `cargo test registry_sync_smoke -- --ignored --nocapture` writes and removes a test-only value under the real HKCU Run key as a manual autostart check.
 
 ## How Much Time Does It Save?
 
@@ -179,7 +196,8 @@ Actual results depend on the number of projects, network speed, and project size
 - [x] Update logs and notifications
 - [x] Configurable TortoiseSVN path in the UI
 - [x] System tray residency, start with Windows, and startup auto-update (autostart launches only)
-- [ ] App self-update (portable executable must currently be replaced manually)
+- [x] App self-update (GitHub Releases check, SHA-256 verified, user-confirmed install; works for installed and portable copies)
+- [x] One-click per-user installer with custom app icon and version info
 - [ ] Single-instance guard and dynamic tray status
 
 ## Disclaimer

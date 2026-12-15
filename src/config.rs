@@ -2,7 +2,8 @@
  * Purpose: Persisting every user setting of the GUI to a single JSON file.
  * Responsibility: Defining the config model (parent folders, per-project
  * enabled/label state, TortoiseProc path, notification mode, webhook, log
- * retention, Windows startup/tray options), loading it at boot, and saving
+ * retention, Windows startup/tray options, app-update check option), loading
+ * it at boot, and saving
  * it on every change.
  * Flow: `App` in main.rs owns an `AppConfig`; this module only converts it
  * to/from disk under the OS config directory. No UI dependencies.
@@ -129,6 +130,15 @@ pub struct AppConfig {
     /// Runs an update for enabled projects 60 seconds after an autostart launch.
     #[serde(default)]
     pub auto_update_on_startup: bool,
+    /// Checks GitHub Releases for a newer app version 10 seconds after every
+    /// launch. Separate from `auto_update_on_startup` (the SVN projects).
+    /// Defaults to true so legacy config files without the field check once.
+    #[serde(default = "default_true")]
+    pub auto_check_updates: bool,
+}
+
+fn default_true() -> bool {
+    true
 }
 
 fn default_tortoiseproc_path() -> PathBuf {
@@ -153,6 +163,7 @@ impl Default for AppConfig {
             start_minimized: false,
             minimize_to_tray_on_close: false,
             auto_update_on_startup: false,
+            auto_check_updates: true,
         }
     }
 }
@@ -300,6 +311,10 @@ mod tests {
         assert!(!config.start_minimized);
         assert!(!config.minimize_to_tray_on_close);
         assert!(!config.auto_update_on_startup);
+        assert!(
+            config.auto_check_updates,
+            "app update auto-check defaults on"
+        );
     }
 
     #[test]
@@ -322,6 +337,7 @@ mod tests {
         config.start_minimized = true;
         config.minimize_to_tray_on_close = true;
         config.auto_update_on_startup = true;
+        config.auto_check_updates = false;
         config.set_project_enabled(Path::new(r"D:\All Projects\Alpha"), false);
 
         let json = serde_json::to_string_pretty(&config).unwrap();
@@ -345,6 +361,10 @@ mod tests {
         assert!(!config.start_minimized);
         assert!(!config.minimize_to_tray_on_close);
         assert!(!config.auto_update_on_startup);
+        assert!(
+            config.auto_check_updates,
+            "legacy files without the field must default to checking for updates"
+        );
     }
 
     #[test]

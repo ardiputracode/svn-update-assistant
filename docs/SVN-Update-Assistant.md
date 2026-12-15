@@ -254,3 +254,9 @@ In line with the "Simplify and Automate" branding, the desktop app
 - [x] Update result logs (live panel plus append-only daily log files)
 - [x] Notifications when updates finish or fail (Windows toasts)
 - [x] A configurable TortoiseSVN path setting
+- [x] System tray residency, start with Windows, and startup auto-update
+  (autostart launches only)
+- [x] App self-update from GitHub Releases (SHA-256 verified, user-confirmed;
+  installed and portable copies alike)
+- [x] One-click per-user installer with the custom logo, plus portable exe
+  releases with `SHA256SUMS.txt` checksums

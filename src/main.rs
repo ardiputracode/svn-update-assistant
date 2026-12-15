@@ -15,18 +15,21 @@
  * Flow: `main` pre-loads the persisted config (`config.rs`) so the initial
  * window visibility is deterministic, then `boot` scans parent folders
  * (`scanner.rs`), prunes old logs (`log.rs`), creates the tray icon
- * (`tray.rs`), refreshes the autostart entry (`autostart.rs`), and arms the
- * startup auto-update. Runs execute in `worker.rs`/`runner.rs` and stream
+ * (`tray.rs`), refreshes the autostart entry (`autostart.rs`), arms the
+ * startup auto-update, and schedules the app update check (`updater.rs`).
+ * Runs execute in `worker.rs`/`runner.rs` and stream
  * events back; toast (`notify.rs`) and webhook (`webhook.rs`) side effects
  * are fired from `update` as tasks so they never block the UI or abort a run.
  */
 mod autostart;
 mod config;
+mod icon;
 mod log;
 mod notify;
 mod runner;
 mod scanner;
 mod tray;
+mod updater;
 mod webhook;
 mod worker;
 
@@ -45,6 +48,22 @@ use std::time::Duration;
 
 /// Delay before an autostart launch runs the enabled projects.
 const AUTO_UPDATE_DELAY: Duration = Duration::from_secs(60);
+
+/// Delay after every launch before checking GitHub Releases for a new app
+/// version (only when `auto_check_updates` is on).
+const APP_UPDATE_CHECK_DELAY: Duration = Duration::from_secs(10);
+
+/// Whether installing a downloaded app update must be refused right now:
+/// while an SVN update run is active, while quitting, while another app
+/// update operation is busy, or when no update is available.
+fn app_update_install_blocked(
+    is_running: bool,
+    pending_quit: bool,
+    update_busy: bool,
+    has_update: bool,
+) -> bool {
+    is_running || pending_quit || update_busy || !has_update
+}
 
 /// Facts captured before the Iced application is built.
 #[derive(Debug, Clone, Copy, Default)]
@@ -95,9 +114,15 @@ pub fn main() -> iced::Result {
         autostart_launch,
         start_hidden,
     };
+    // Custom window/taskbar icon from the embedded brand icon; a decode
+    // failure falls back to the platform default icon.
+    let window_icon = icon::decode_ico_rgba(icon::ICON_BYTES)
+        .ok()
+        .and_then(|(rgba, width, height)| window::icon::from_rgba(rgba, width, height).ok());
     let window_settings = window::Settings {
         size: iced::Size::new(1150.0, 760.0),
         visible: !start_hidden,
+        icon: window_icon,
         // Close requests are handled by `subscription`/`update` so the app
         // can hide to the tray or cancel a run before exiting.
         exit_on_close_request: false,
@@ -271,6 +296,17 @@ enum Message {
     WindowCloseRequested(window::Id),
     TrayAction(tray::TrayAction),
     AutoUpdateDue,
+    /// The 10-second post-launch app update check became due.
+    AppUpdateCheckDue,
+    /// Manual "Check now" in the Updates settings section.
+    CheckUpdatesNow,
+    /// Result of a GitHub Releases check (`updater::check_latest`).
+    AppUpdateChecked(Result<Option<updater::UpdateInfo>, String>),
+    /// User-confirmed install of the available app update.
+    InstallAppUpdate,
+    /// Result of downloading + verifying the update (`updater::download_verified`).
+    AppUpdateDownloaded(Result<PathBuf, String>),
+    AutoCheckUpdatesToggled(bool),
     WorkerProgress(WorkerEvent),
     WorkerFinished(Result<(), String>),
     SideEffectDone(Result<String, String>),
@@ -309,6 +345,12 @@ struct App {
     tray_hint_shown: bool,
     /// The one-shot startup auto-update was already evaluated.
     auto_update_handled: bool,
+    /// Newer app release found by the last check, if any.
+    available_app_update: Option<updater::UpdateInfo>,
+    /// An app update check or download is currently running.
+    app_update_busy: bool,
+    /// Human-readable app update status shown in Settings > Updates.
+    app_update_status: String,
     /// Registry seam so tests can simulate success/failure without HKCU.
     autostart_sync: fn(bool) -> Result<(), String>,
 }
@@ -387,6 +429,20 @@ impl App {
                 |_| Message::AutoUpdateDue,
             ));
         }
+        // The app update check runs after every launch (including autostart
+        // launches) when enabled; it never installs anything by itself.
+        if app.config.auto_check_updates {
+            app.add_log(&format!(
+                "App update check scheduled in {} seconds.",
+                APP_UPDATE_CHECK_DELAY.as_secs()
+            ));
+            tasks.push(Task::perform(
+                async move {
+                    tokio::time::sleep(APP_UPDATE_CHECK_DELAY).await;
+                },
+                |_| Message::AppUpdateCheckDue,
+            ));
+        }
         (app, Task::batch(tasks))
     }
 
@@ -437,6 +493,9 @@ impl App {
             pending_quit: false,
             tray_hint_shown: false,
             auto_update_handled: false,
+            available_app_update: None,
+            app_update_busy: false,
+            app_update_status: "Not checked yet.".to_string(),
             autostart_sync: autostart::sync_enabled,
         };
         app.rescan_projects();
@@ -745,6 +804,16 @@ impl App {
     /// duplicates keep the first match).
     fn row_mut(&mut self, path: &Path) -> Option<&mut ProjectRow> {
         self.projects.iter_mut().find(|row| row.path == path)
+    }
+
+    /// Starts a GitHub Releases check unless one is already running.
+    fn start_app_update_check(&mut self) -> Task<Message> {
+        if self.app_update_busy {
+            return Task::none();
+        }
+        self.app_update_busy = true;
+        self.app_update_status = "Checking for updates...".to_string();
+        Task::perform(updater::check_latest(), Message::AppUpdateChecked)
     }
 
     fn update(&mut self, message: Message) -> Task<Message> {
@@ -1161,6 +1230,124 @@ impl App {
                 let targets = Self::tasks_from(&enabled);
                 self.start_run(targets, "startup")
             }
+            Message::AppUpdateCheckDue => {
+                // The scheduled check only runs when the option stayed on.
+                if self.config.auto_check_updates {
+                    self.start_app_update_check()
+                } else {
+                    Task::none()
+                }
+            }
+            Message::CheckUpdatesNow => self.start_app_update_check(),
+            Message::AppUpdateChecked(result) => {
+                self.app_update_busy = false;
+                match result {
+                    Ok(Some(info)) => {
+                        self.available_app_update = Some(info.clone());
+                        self.app_update_status = format!("Version {} is available.", info.version);
+                        self.add_log(&format!(
+                            "App update available: version {} (current {}).",
+                            info.version,
+                            env!("CARGO_PKG_VERSION")
+                        ));
+                        // Toast so the user notices even from the tray/other
+                        // page; installing still requires the Settings click.
+                        let version = info.version.to_string();
+                        Task::perform(
+                            async move {
+                                notify::send_toast(
+                                    "SVN Update Assistant",
+                                    &format!(
+                                        "Version {version} is available. Open Settings to install."
+                                    ),
+                                )
+                                .map(|_| "App update toast sent".to_string())
+                            },
+                            Message::SideEffectDone,
+                        )
+                    }
+                    Ok(None) => {
+                        self.available_app_update = None;
+                        self.app_update_status =
+                            format!("You are up to date (v{}).", env!("CARGO_PKG_VERSION"));
+                        self.add_log("App update check: no newer version available.");
+                        Task::none()
+                    }
+                    Err(err) => {
+                        // Check failures are log-only: never disturb the user
+                        // beyond the Updates status line.
+                        self.app_update_status = "Update check failed (see log).".to_string();
+                        self.add_log(&format!("App update check failed: {err}"));
+                        Task::none()
+                    }
+                }
+            }
+            Message::InstallAppUpdate => {
+                if self.is_running {
+                    // Installing mid-run would replace the exe under the
+                    // active SVN run; refuse until the run finishes.
+                    self.add_log(
+                        "App update install blocked: an SVN update is running. Stop it first.",
+                    );
+                    self.app_update_status =
+                        "Cannot install while an SVN update is running.".to_string();
+                    return Task::none();
+                }
+                if app_update_install_blocked(
+                    self.is_running,
+                    self.pending_quit,
+                    self.app_update_busy,
+                    self.available_app_update.is_some(),
+                ) {
+                    return Task::none();
+                }
+                let info = self.available_app_update.clone().expect("checked above");
+                self.app_update_busy = true;
+                self.app_update_status = format!("Downloading version {}...", info.version);
+                self.add_log(&format!(
+                    "Downloading app update version {} (SHA-256 verification included).",
+                    info.version
+                ));
+                Task::perform(
+                    async move { updater::download_verified(&info).await },
+                    Message::AppUpdateDownloaded,
+                )
+            }
+            Message::AppUpdateDownloaded(result) => {
+                self.app_update_busy = false;
+                match result {
+                    Ok(downloaded) => {
+                        self.add_log("App update downloaded and verified; installing.");
+                        self.app_update_status = "Installing update...".to_string();
+                        // Relaunch passes --minimized only for a real
+                        // autostart launch, so the SVN startup auto-update
+                        // is not falsely triggered by this relaunch.
+                        match updater::apply_update(&downloaded, self.launch.autostart_launch) {
+                            Ok(()) => iced::exit(),
+                            Err(err) => {
+                                self.app_update_status =
+                                    "Update install failed (see log).".to_string();
+                                self.add_log(&format!("App update install failed: {err}"));
+                                Task::none()
+                            }
+                        }
+                    }
+                    Err(err) => {
+                        self.app_update_status = "Update download failed (see log).".to_string();
+                        self.add_log(&format!("App update download failed: {err}"));
+                        Task::none()
+                    }
+                }
+            }
+            Message::AutoCheckUpdatesToggled(enabled) => {
+                self.config.auto_check_updates = enabled;
+                self.persist();
+                self.add_log(&format!(
+                    "Automatically check for app updates {}.",
+                    if enabled { "enabled" } else { "disabled" }
+                ));
+                Task::none()
+            }
             Message::WorkerProgress(event) => match &event {
                 WorkerEvent::ProjectStarted { name, path } => {
                     if self.row_mut(path).is_none() {
@@ -1497,8 +1684,44 @@ impl App {
         .into()
     }
 
+    /// "Install update" row of the Updates section: shown only when a newer
+    /// version was found, and inert while an SVN run is active, while
+    /// quitting, or while a check/download is busy.
+    fn app_update_install_row(&self) -> Element<'_, Message> {
+        let Some(info) = &self.available_app_update else {
+            return text("No update available.").size(13).into();
+        };
+        let blocked = app_update_install_blocked(
+            self.is_running,
+            self.pending_quit,
+            self.app_update_busy,
+            true,
+        );
+        let button: Element<'_, Message> = if blocked {
+            button(text("Install update")).padding(6).into()
+        } else {
+            button(text("Install update"))
+                .on_press(Message::InstallAppUpdate)
+                .padding(6)
+                .into()
+        };
+        let hint = if self.is_running {
+            "Stop the current update run first."
+        } else {
+            "Downloads, verifies SHA-256, replaces the app, and relaunches."
+        };
+        row![
+            text(format!("Version {} is available.", info.version)).width(280),
+            button,
+            text(hint).size(13).style(|_theme| muted_text_style()),
+        ]
+        .spacing(12)
+        .align_y(Alignment::Center)
+        .into()
+    }
+
     /// Settings page: TortoiseProc path, notifications, webhook, log
-    /// retention, and startup/tray options. Owns the full page height.
+    /// retention, startup/tray options, and app updates. Owns the full page.
     fn settings_view(&self) -> Element<'_, Message> {
         let tortoise_found = self.config.tortoise_proc_path.is_file();
         let found_text: Element<'_, Message> = if tortoise_found {
@@ -1647,6 +1870,37 @@ impl App {
             ]
             .spacing(8)
             .align_y(Alignment::Center),
+            section_heading("Updates"),
+            row![
+                text(format!("Current version: v{}", env!("CARGO_PKG_VERSION"))).width(190),
+                text("Checks GitHub Releases for a newer app version.")
+                    .size(13)
+                    .style(|_theme| muted_text_style()),
+            ]
+            .spacing(8)
+            .align_y(Alignment::Center),
+            row![
+                checkbox(self.config.auto_check_updates)
+                    .label("Automatically check for app updates")
+                    .on_toggle(Message::AutoCheckUpdatesToggled)
+                    .size(17),
+                text("10 seconds after start; installing always needs your click.")
+                    .size(13)
+                    .style(|_theme| muted_text_style()),
+            ]
+            .spacing(12)
+            .align_y(Alignment::Center),
+            row![
+                button(text("Check now"))
+                    .on_press(Message::CheckUpdatesNow)
+                    .padding(6),
+                text(self.app_update_status.clone())
+                    .size(13)
+                    .style(|_theme| muted_text_style()),
+            ]
+            .spacing(12)
+            .align_y(Alignment::Center),
+            self.app_update_install_row(),
         ]
         .spacing(10);
         // The Settings page owns the full window height (no log panel
@@ -2316,6 +2570,121 @@ mod tests {
         // add_parent_folder is the guard used by the dialog handler.
         assert!(!app.config.add_parent_folder(&parent));
         assert_eq!(app.config.parent_folders.len(), 1);
+    }
+
+    /// A fake available update used by the app-update state tests.
+    fn fake_update() -> updater::UpdateInfo {
+        updater::UpdateInfo {
+            version: semver::Version::parse("9.9.9").unwrap(),
+            tag: "v9.9.9".to_string(),
+            portable_url: "https://example.invalid/svn-update-assistant.exe".to_string(),
+            checksums_url: "https://example.invalid/SHA256SUMS.txt".to_string(),
+            portable_size: Some(42),
+        }
+    }
+
+    #[test]
+    fn app_update_install_is_blocked() {
+        assert!(app_update_install_blocked(false, false, false, false));
+        assert!(app_update_install_blocked(true, false, false, true));
+        assert!(app_update_install_blocked(false, true, false, true));
+        assert!(app_update_install_blocked(false, false, true, true));
+        assert!(!app_update_install_blocked(false, false, false, true));
+    }
+
+    #[test]
+    fn app_update_check_results_drive_status_and_availability() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = test_app(dir.path());
+
+        // The due message starts a check and marks the UI busy.
+        let _ = app.update(Message::AppUpdateCheckDue);
+        assert!(app.app_update_busy);
+        assert!(app.app_update_status.contains("Checking"));
+
+        // A found update becomes available and is logged.
+        let _ = app.update(Message::AppUpdateChecked(Ok(Some(fake_update()))));
+        assert!(!app.app_update_busy);
+        assert_eq!(app.available_app_update.as_ref().unwrap().tag, "v9.9.9");
+        assert!(app.app_update_status.contains("9.9.9"));
+        assert!(app.log_store.text().contains("App update available"));
+
+        // Up-to-date clears availability again.
+        let _ = app.update(Message::AppUpdateChecked(Ok(None)));
+        assert!(app.available_app_update.is_none());
+        assert!(app.app_update_status.contains("up to date"));
+
+        // A failed check is log-only and keeps the app otherwise untouched.
+        let _ = app.update(Message::AppUpdateChecked(Err("network down".to_string())));
+        assert!(app.app_update_status.contains("failed"));
+        assert!(app.log_store.text().contains("network down"));
+        assert!(!app.is_running);
+
+        // The scheduled check respects the user toggle.
+        app.config.auto_check_updates = false;
+        let _ = app.update(Message::AppUpdateCheckDue);
+        assert!(!app.app_update_busy);
+    }
+
+    #[test]
+    fn app_update_install_blocked_while_running_or_without_update() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = test_app(dir.path());
+
+        // No available update: install is a no-op.
+        let _ = app.update(Message::InstallAppUpdate);
+        assert!(!app.app_update_busy);
+
+        // While an SVN run is active the install must be refused and logged.
+        app.available_app_update = Some(fake_update());
+        app.config.tortoise_proc_path = std::env::current_exe().unwrap();
+        let _ = app.update(Message::UpdateAll);
+        assert!(app.is_running);
+        let _ = app.update(Message::InstallAppUpdate);
+        assert!(!app.app_update_busy, "no download may start during a run");
+        assert!(app.log_store.text().contains("install blocked"));
+        assert!(app
+            .app_update_status
+            .contains("Cannot install while an SVN update is running"));
+    }
+
+    #[test]
+    fn app_update_download_failure_is_logged_not_installed() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = test_app(dir.path());
+        app.app_update_busy = true;
+
+        let _ = app.update(Message::AppUpdateDownloaded(Err(
+            "checksum mismatch".to_string()
+        )));
+
+        assert!(!app.app_update_busy);
+        assert!(app.app_update_status.contains("download failed"));
+        assert!(app.log_store.text().contains("checksum mismatch"));
+    }
+
+    #[test]
+    fn auto_check_updates_toggle_persists_and_settings_render() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = test_app(dir.path());
+        assert!(app.config.auto_check_updates);
+
+        let _ = app.update(Message::AutoCheckUpdatesToggled(false));
+        assert!(!app.config.auto_check_updates);
+        assert!(
+            !AppConfig::load_from(&app.config_path)
+                .unwrap()
+                .auto_check_updates
+        );
+
+        // The Updates section (with install row states) renders on Settings.
+        app.available_app_update = Some(fake_update());
+        let _ = app.update(Message::PageSelected(Page::Settings));
+        let _ = app.view();
+        app.is_running = true;
+        let _ = app.view();
+        app.is_running = false;
+        let _ = app.view();
     }
 
     #[test]

@@ -2,6 +2,27 @@
 
 All notable changes to this project are documented here.
 
+## 0.2.0 - 2026-12-15
+
+### Added
+
+- Custom app branding (`assets/logo.png`, `assets/app.ico`): the exe,
+  installer, uninstaller, window/taskbar, and tray now show the new logo,
+  and exe Properties show product name, version, and copyright.
+- One-click per-user installer (`installer/svn-update-assistant.iss`,
+  Inno Setup 6): `SVN-Update-Assistant-Setup-<version>.exe` installs
+  without administrator rights, adds Start Menu and optional desktop
+  shortcuts, and registers an uninstaller that removes the app's autostart
+  entry while keeping `config.json` and logs.
+- App self-update (`src/updater.rs`): after every launch (10 seconds,
+  toggleable in Settings > Updates) the app checks GitHub Releases,
+  downloads the portable exe with a size cap, verifies its SHA-256 against
+  `SHA256SUMS.txt`, replaces itself, and relaunches — only after the user
+  clicks "Install update", and never while an SVN update is running.
+- Release workflow (`.github/workflows/release.yml`): pushing a matching
+  `v<version>` tag runs the tests, builds the release exe and installer,
+  generates `SHA256SUMS.txt`, and publishes the GitHub Release.
+
 ## Unreleased
 
 ### Added
