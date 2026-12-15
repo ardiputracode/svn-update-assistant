@@ -152,12 +152,32 @@ mod tests {
         assert_eq!((width, height), (32, 32));
         assert_eq!(rgba.len(), 32 * 32 * 4);
         assert!(
-            rgba.chunks_exact(4).any(|pixel| pixel[3] == 255),
-            "icon must contain opaque pixels"
+            rgba.chunks_exact(4).all(|pixel| pixel[3] == 255),
+            "the brand icon frame is fully opaque (navy square background)"
         );
-        assert!(
-            rgba.chunks_exact(4).any(|pixel| pixel[3] == 0),
-            "rounded corners must stay transparent"
+
+        // Regression checks with exact sample pixels from the asset: a
+        // previous derivation scrambled the pixel order, which rendered as
+        // static noise ("broken TV") in the tray and title bar while the
+        // size/opacity checks above still passed.
+        let pixel = |x: usize, y: usize| {
+            let start = (y * 32 + x) * 4;
+            &rgba[start..start + 4]
+        };
+        assert_eq!(
+            pixel(16, 16),
+            &[255, 108, 0, 255],
+            "center must be the orange folder"
+        );
+        assert_eq!(
+            pixel(2, 2),
+            &[3, 10, 51, 255],
+            "corner must be the navy background"
+        );
+        assert_eq!(
+            pixel(28, 13),
+            &[2, 165, 149, 255],
+            "right side must be the teal turtle"
         );
     }
 
