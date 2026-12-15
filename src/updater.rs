@@ -147,12 +147,22 @@ pub fn verify_sha256(bytes: &[u8], expected_hex: &str) -> Result<(), String> {
     }
 }
 
+/// `User-Agent` sent to GitHub.
+///
+/// The product name cannot be used here: GitHub's edge rejects any
+/// User-Agent containing "svn" with HTTP 403 and an HTML error page
+/// (verified against api.github.com: `SVN-Updater/0.2.0` is rejected while
+/// `UpdateAssistant/0.2.0` is accepted). Keep the "svn" token out of this
+/// string, including any URL suffix.
+const USER_AGENT: &str = concat!("UpdateAssistant/", env!("CARGO_PKG_VERSION"));
+
 /// Builds the HTTP client shared by the release check and the downloads.
-/// GitHub's API requires a `User-Agent` header, so one is always set.
+/// GitHub's API requires a `User-Agent` header, so one is always set
+/// (see `USER_AGENT`).
 fn http_client() -> Result<reqwest::Client, String> {
     reqwest::Client::builder()
         .timeout(std::time::Duration::from_secs(60))
-        .user_agent(concat!("SVN-Update-Assistant/", env!("CARGO_PKG_VERSION")))
+        .user_agent(USER_AGENT)
         .build()
         .map_err(|err| format!("Cannot build the HTTP client: {err}"))
 }
@@ -221,7 +231,18 @@ async fn check_latest_from(url: &str, current_version: &str) -> Result<Option<Up
         .await
         .map_err(|err| format!("Update check failed: {err}"))?;
     if !response.status().is_success() {
-        return Err(format!("Update check returned HTTP {}.", response.status()));
+        // Include a snippet of the response body: GitHub explains rejections
+        // there (rate-limit JSON message, abuse-detection pages), and the
+        // numeric status alone does not say why the check failed.
+        let status = response.status();
+        let body = response.text().await.unwrap_or_default();
+        let snippet = body.split_whitespace().collect::<Vec<_>>().join(" ");
+        let snippet: String = snippet.chars().take(200).collect();
+        return Err(if snippet.is_empty() {
+            format!("Update check returned HTTP {status}.")
+        } else {
+            format!("Update check returned HTTP {status}: {snippet}")
+        });
     }
     let release: GitHubRelease = response
         .json()
@@ -402,6 +423,46 @@ ABCDEF0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF0123456789  SVN-Update-Ass
     fn relaunch_args_pass_minimized_only_for_autostart_launches() {
         assert_eq!(relaunch_args(true), vec!["--minimized"]);
         assert!(relaunch_args(false).is_empty());
+    }
+
+    #[test]
+    fn user_agent_has_no_svn_token() {
+        // GitHub's edge rejects User-Agents containing "svn" with HTTP 403;
+        // the updater User-Agent must stay free of that token.
+        assert!(
+            !USER_AGENT.to_ascii_lowercase().contains("svn"),
+            "{USER_AGENT}"
+        );
+        assert!(
+            USER_AGENT.contains(env!("CARGO_PKG_VERSION")),
+            "{USER_AGENT}"
+        );
+    }
+
+    #[tokio::test]
+    async fn check_failure_includes_the_response_body() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        std::thread::spawn(move || {
+            let Ok((mut stream, _)) = listener.accept() else {
+                return;
+            };
+            let mut buf = [0u8; 8192];
+            let _ = stream.read(&mut buf);
+            let body = r#"{"message":"API rate limit exceeded for 127.0.0.1."}"#;
+            let response = format!(
+                "HTTP/1.1 403 Forbidden\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            let _ = stream.write_all(response.as_bytes());
+        });
+        let base = format!("http://{addr}");
+        let err = check_latest_from(&format!("{base}/latest"), "0.1.0")
+            .await
+            .unwrap_err();
+        assert!(err.contains("403"), "{err}");
+        assert!(err.contains("rate limit"), "{err}");
     }
 
     /// Starts a tiny loopback HTTP server that answers from `routes`
