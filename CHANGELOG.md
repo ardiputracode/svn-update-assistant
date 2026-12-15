@@ -2,6 +2,24 @@
 
 All notable changes to this project are documented here.
 
+## 0.4.0 - 2026-12-15
+
+### Fixed
+
+- Uninstall no longer leaves the app running: the uninstaller now stops any
+  running instance first (including a tray-resident one, which ignores a
+  graceful close by hiding to the tray), so the program files are removed
+  unlocked and no process survives the uninstall. Installer-installed copies
+  from before this fix keep the old uninstaller behavior; running the new
+  Setup once refreshes it.
+- App auto-update from an installer-installed copy: it now silently runs the
+  new Setup (verified against `SHA256SUMS.txt`) instead of only replacing
+  the exe, so the version in Windows Settings > Apps and the uninstaller
+  match the running version — including the 0.3.0 uninstaller prompt, which
+  previously never reached updated installs. Portable copies keep the
+  self-replace path, and the recorded Windows install version is also
+  refreshed at startup for copies updated before this fix.
+
 ## 0.3.0 - 2026-12-15
 
 ### Added

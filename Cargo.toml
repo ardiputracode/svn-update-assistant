@@ -1,6 +1,6 @@
 [package]
 name = "svn-update-assistant"
-version = "0.3.0"
+version = "0.4.0"
 edition = "2021"
 rust-version = "1.88"
 description = "Desktop GUI that sequentially updates first-level SVN working copies through TortoiseProc.exe"
@@ -21,7 +21,8 @@ chrono = "0.4"
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls", "stream"] }
 tokio = { version = "1", features = ["rt", "time", "macros", "sync", "process", "io-util"] }
 rfd = { version = "0.17", default-features = false }
-# App self-update: replace the running executable (installed or portable copy).
+# App self-update: portable copies replace the running executable;
+# installer-managed copies run the verified Setup asset instead.
 self-replace = "1"
 # SHA-256 verification of downloaded updates (matches SHA256SUMS.txt).
 sha2 = "0.10"

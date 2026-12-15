@@ -2,13 +2,18 @@
 ; Responsibility: Installing the portable exe into the per-user Programs
 ; folder (no administrator rights), creating Start Menu and optional desktop
 ; shortcuts, registering the uninstaller, and showing the custom app icon.
-; Flow: Built by installer/build-installer.ps1 (locally and in CI). Uninstall
-; removes the app-owned HKCU Run value and, only when the user ticks the
-; opt-in checkbox in the uninstall prompt, config.json and daily logs in
-; the user's AppData folder. Silent uninstall keeps them.
+; Flow: Built by installer/build-installer.ps1 (locally and in CI). The app's
+; self-update runs this Setup silently with /RELAUNCH=1 (and /MINIMIZED=1 for
+; an autostart launch) for installer-managed copies, which refreshes the
+; uninstall entry/uninstaller and relaunches the app from [Code] below.
+; Uninstall first force-terminates any running app instance (including a
+; tray-resident or portable one), then removes the app-owned HKCU Run value
+; and, only when the user ticks the opt-in checkbox in the uninstall prompt,
+; config.json and daily logs in the user's AppData folder. Silent uninstall
+; keeps them.
 
 #ifndef AppVersion
-  #define AppVersion "0.3.0"
+  #define AppVersion "0.4.0"
 #endif
 #define MyAppName "SVN Update Assistant"
 #define MyAppExeName "svn-update-assistant.exe"
@@ -57,6 +62,8 @@ Name: "{userprograms}\{#MyAppName}\{#MyAppName}"; Filename: "{app}\{#MyAppExeNam
 Name: "{userdesktop}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"; IconFilename: "{app}\{#MyAppExeName}"; Tasks: desktopicon
 
 [Run]
+; Interactive installs launch here. Silent self-updates skip this entry
+; (skipifsilent) and relaunch from CurStepChanged in [Code] instead.
 Filename: "{app}\{#MyAppExeName}"; Description: "Launch SVN Update Assistant"; Flags: nowait postinstall skipifsilent
 
 [UninstallRun]
@@ -66,11 +73,26 @@ Filename: "{app}\{#MyAppExeName}"; Description: "Launch SVN Update Assistant"; F
 var
   DeleteUserDataOnUninstall: Boolean;
 
+// Force-terminates every running SVN Update Assistant process before the
+// uninstaller removes files. CloseApplications only covers Setup installs,
+// and a tray-resident instance intercepts a graceful close by hiding to
+// the tray instead of exiting, so only a forced termination releases the
+// installed exe. Killing by image name also stops instances started from
+// another location (e.g. a portable copy), which would otherwise keep the
+// app alive after uninstall. A missing process is not an error.
+procedure TerminateRunningApp;
+var
+  ResultCode: Integer;
+begin
+  Exec('taskkill.exe', '/F /IM "{#MyAppExeName}"', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
+end;
+
 // Asks, before uninstalling starts, whether config.json and the daily
 // logs in AppData should also be deleted. The opt-in checkbox is left
 // unticked by default, so user data is kept unless the user ticks it.
 // Cancelling this prompt aborts the uninstall. Silent uninstall never
-// shows the prompt and always keeps the user data.
+// shows the prompt and always keeps the user data. Either way, a confirmed
+// uninstall first terminates the running app so its files are unlocked.
 function InitializeUninstall: Boolean;
 var
   Form: TSetupForm;
@@ -84,9 +106,13 @@ begin
   Result := True;
   DeleteUserDataOnUninstall := False;
 
-  // Never delete user data without asking: skip the prompt when silent.
+  // Never delete user data without asking: skip the prompt when silent,
+  // but still stop the running app before any file is removed.
   if UninstallSilent then
+  begin
+    TerminateRunningApp;
     Exit;
+  end;
 
   Form := CreateCustomForm(420, 180, False, True);
   try
@@ -140,9 +166,33 @@ begin
     Choice := Form.ShowModal();
     Result := Choice = mrOk;
     if Result then
+    begin
       DeleteUserDataOnUninstall := CheckBox.Checked;
+      // The user confirmed the uninstall; stop the (possibly
+      // tray-resident) app now so its files are no longer locked when
+      // deletion begins. Cancelling above skips this and aborts.
+      TerminateRunningApp;
+    end;
   finally
     Form.Free();
+  end;
+end;
+
+// Relaunches the app after a silent in-app update. The updater runs this
+// Setup with /VERYSILENT and /RELAUNCH=1 (plus /MINIMIZED=1 when the update
+// started from an autostart launch); the interactive [Run] entry is skipped
+// in silent mode, so without this step the app would stay closed after
+// updating. Manual Setup runs pass neither parameter and are unaffected.
+procedure CurStepChanged(CurStep: TSetupStep);
+var
+  ResultCode: Integer;
+begin
+  if (CurStep = ssPostInstall) and (CmdLineParam('RELAUNCH') <> '') then
+  begin
+    if CmdLineParam('MINIMIZED') <> '' then
+      Exec(ExpandConstant('{app}\{#MyAppExeName}'), '--minimized', '', SW_SHOW, ewNoWait, ResultCode)
+    else
+      Exec(ExpandConstant('{app}\{#MyAppExeName}'), '', '', SW_SHOW, ewNoWait, ResultCode);
   end;
 end;
 

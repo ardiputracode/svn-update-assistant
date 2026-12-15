@@ -2,15 +2,20 @@
  * Purpose: Checking GitHub Releases for a newer app version and installing
  * it in place (the README roadmap "app self-update" item).
  * Responsibility: Parsing the latest-release payload, comparing semantic
- * versions, selecting the portable exe + checksum assets, downloading with a
- * size cap, verifying SHA-256, replacing the running executable with
- * `self-replace`, and relaunching it.
+ * versions, selecting the portable exe, Setup installer, and checksum
+ * assets, downloading with a size cap, verifying SHA-256, and installing.
+ * Installer-managed copies (an Inno `unins*.exe` next to the running exe)
+ * update by silently running the verified Setup asset so the uninstall
+ * registry entry and uninstaller are refreshed with the new version;
+ * portable copies self-replace the running executable. Both paths relaunch
+ * the app afterwards.
  * Flow: `main.rs` calls `check_latest` (10 s after launch and from the
  * Settings "Check now" button), then — only after a user click — calls
  * `download_verified` and `apply_update`. The release asset contract is
- * `svn-update-assistant.exe` plus `SHA256SUMS.txt` on the stable
- * `releases/latest` tag `v<version>`. Failures are returned as strings and
- * only logged by the caller.
+ * `svn-update-assistant.exe`, `SVN-Update-Assistant-Setup-<version>.exe`,
+ * and `SHA256SUMS.txt` on the stable `releases/latest` tag `v<version>`.
+ * `sync_display_version` additionally heals the Windows install version at
+ * boot. Failures are returned as strings and only logged by the caller.
  */
 use semver::Version;
 use serde::Deserialize;
@@ -20,8 +25,22 @@ use std::path::{Path, PathBuf};
 /// Portable executable asset published with every release.
 pub const PORTABLE_ASSET_NAME: &str = "svn-update-assistant.exe";
 
+/// Prefix of the Inno Setup installer asset (`<prefix><version>.exe`)
+/// published with every release.
+pub const SETUP_ASSET_PREFIX: &str = "SVN-Update-Assistant-Setup-";
+
 /// Checksum file asset published with every release.
 pub const CHECKSUMS_ASSET_NAME: &str = "SHA256SUMS.txt";
+
+/// File-name prefix of the uninstaller Inno Setup writes next to the
+/// installed exe (`unins000.exe` for the first install).
+const UNINSTALLER_PREFIX: &str = "unins";
+
+/// The Setup installer asset name for `version`
+/// (`SVN-Update-Assistant-Setup-<version>.exe`).
+pub fn setup_asset_name(version: &Version) -> String {
+    format!("{SETUP_ASSET_PREFIX}{version}.exe")
+}
 
 /// Hard cap for one download (the portable exe is far below this).
 pub const MAX_DOWNLOAD_BYTES: u64 = 100 * 1024 * 1024;
@@ -46,7 +65,9 @@ struct GitHubRelease {
 }
 
 /// A newer release ready to install: its version plus the download URLs of
-/// the portable executable and its checksum file.
+/// the portable executable and its checksum file. The Setup installer asset
+/// is optional: releases without it (and portable copies in general) fall
+/// back to the portable self-replace path.
 #[derive(Debug, Clone, PartialEq)]
 pub struct UpdateInfo {
     pub version: Version,
@@ -54,6 +75,19 @@ pub struct UpdateInfo {
     pub portable_url: String,
     pub checksums_url: String,
     pub portable_size: Option<u64>,
+    pub installer_url: Option<String>,
+    pub installer_name: Option<String>,
+    pub installer_size: Option<u64>,
+}
+
+/// A verified download ready for `apply_update`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct DownloadedUpdate {
+    /// Temp file holding the verified portable exe or Setup installer.
+    pub path: PathBuf,
+    /// True when `path` is the Setup installer (installer-managed copy),
+    /// false when it is the portable exe.
+    pub via_installer: bool,
 }
 
 /// The GitHub API URL of the latest stable release of this repository.
@@ -97,12 +131,20 @@ fn available_update(
             release.tag_name
         )
     })?;
+    // The Setup asset is matched by its exact release-contract name. It is
+    // optional: a release without it still updates portable copies (and
+    // installer-managed copies fall back to self-replace).
+    let setup_name = setup_asset_name(&latest);
+    let installer = find(&setup_name);
     Ok(Some(UpdateInfo {
         version: latest,
         tag: release.tag_name.clone(),
         portable_url: portable.browser_download_url.clone(),
         checksums_url: checksums.browser_download_url.clone(),
         portable_size: portable.size,
+        installer_url: installer.map(|asset| asset.browser_download_url.clone()),
+        installer_name: installer.map(|_| setup_name),
+        installer_size: installer.and_then(|asset| asset.size),
     }))
 }
 
@@ -251,29 +293,87 @@ async fn check_latest_from(url: &str, current_version: &str) -> Result<Option<Up
     available_update(current_version, &release)
 }
 
-/// Downloads the portable exe and its checksum file, verifies the SHA-256,
-/// and writes the verified exe to a temp file ready for `apply_update`.
+/// Whether `exe` is the copy Inno Setup installed: Setup writes its
+/// uninstaller (`unins000.exe`) next to the exe and registers the uninstall
+/// entry, while a portable copy has no such sibling. Only installer-managed
+/// copies may update through the Setup asset, so a portable copy is never
+/// silently turned into an installed one (or duplicated).
+pub fn is_installer_managed(exe: &Path) -> bool {
+    exe.parent().is_some_and(has_uninstaller_sibling)
+}
+
+/// Whether `dir` directly contains an Inno uninstaller executable.
+fn has_uninstaller_sibling(dir: &Path) -> bool {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return false;
+    };
+    entries.flatten().any(|entry| {
+        let name = entry.file_name().to_string_lossy().to_ascii_lowercase();
+        name.starts_with(UNINSTALLER_PREFIX) && name.ends_with(".exe")
+    })
+}
+
+/// Downloads the update asset and its checksum file, verifies the SHA-256,
+/// and writes the verified file to a temp path ready for `apply_update`.
+///
+/// Installer-managed copies download the Setup installer (when the release
+/// carries one) so `apply_update` can refresh the uninstall registry entry
+/// and uninstaller; every other copy downloads the portable exe.
 ///
 /// # Errors
 /// Any download, checksum, or write failure; nothing is installed.
-pub async fn download_verified(update: &UpdateInfo) -> Result<PathBuf, String> {
+pub async fn download_verified(update: &UpdateInfo) -> Result<DownloadedUpdate, String> {
+    let use_installer = update.installer_url.is_some()
+        && std::env::current_exe().is_ok_and(|exe| is_installer_managed(&exe));
+    download_verified_with(update, use_installer).await
+}
+
+/// `download_verified` with an explicit installer choice (test seam).
+/// The installer is used only when `use_installer` is set and the release
+/// carries the Setup asset; otherwise the portable exe is downloaded.
+async fn download_verified_with(
+    update: &UpdateInfo,
+    use_installer: bool,
+) -> Result<DownloadedUpdate, String> {
+    let (url, asset_name, via_installer) =
+        match (use_installer, &update.installer_url, &update.installer_name) {
+            (true, Some(url), Some(name)) => (url.clone(), name.clone(), true),
+            _ => (
+                update.portable_url.clone(),
+                PORTABLE_ASSET_NAME.to_string(),
+                false,
+            ),
+        };
+
     let checksums = download_bounded(&update.checksums_url, MAX_CHECKSUM_BYTES)
         .await
         .map_err(|err| format!("Checksum download failed: {err}"))?;
     let checksums_text = String::from_utf8_lossy(&checksums);
-    let expected = parse_checksum(&checksums_text, PORTABLE_ASSET_NAME)?;
-    let bytes = download_bounded(&update.portable_url, MAX_DOWNLOAD_BYTES)
+    let expected = parse_checksum(&checksums_text, &asset_name)?;
+    let bytes = download_bounded(&url, MAX_DOWNLOAD_BYTES)
         .await
         .map_err(|err| format!("Update download failed: {err}"))?;
     verify_sha256(&bytes, &expected)?;
 
-    let target = std::env::temp_dir().join(format!(
-        "svn-update-assistant-update-{}.exe",
-        update.version
-    ));
+    // Keep the Setup asset's own name (it carries the version). The portable
+    // download gets a unique temp name so parallel downloads (two running
+    // instances) cannot clobber or delete each other's file.
+    let file_name = if via_installer {
+        asset_name
+    } else {
+        let nonce = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|elapsed| elapsed.as_nanos())
+            .unwrap_or_default();
+        format!("svn-update-assistant-update-{}-{nonce}.exe", update.version)
+    };
+    let target = std::env::temp_dir().join(file_name);
     std::fs::write(&target, &bytes)
         .map_err(|err| format!("Cannot write the downloaded update: {err}"))?;
-    Ok(target)
+    Ok(DownloadedUpdate {
+        path: target,
+        via_installer,
+    })
 }
 
 /// Arguments for relaunching after a successful self-replacement.
@@ -288,19 +388,56 @@ pub fn relaunch_args(autostart_launch: bool) -> Vec<&'static str> {
     }
 }
 
-/// Replaces the running executable with the verified download at
-/// `downloaded`, removes the temp file, and relaunches the new version.
+/// Arguments for silently running the verified Setup installer.
+///
+/// The click on "Install update" is the user's confirmation, so no wizard
+/// is shown. `/RELAUNCH=1` asks the post-install step in
+/// `installer/svn-update-assistant.iss` to relaunch the app (the interactive
+/// `[Run]` entry is skipped in silent mode); `/MINIMIZED=1` preserves a real
+/// autostart launch exactly like `relaunch_args`.
+pub fn installer_args(autostart_launch: bool) -> Vec<&'static str> {
+    let mut args = vec![
+        "/VERYSILENT",
+        "/SUPPRESSMSGBOXES",
+        "/NORESTART",
+        "/RELAUNCH=1",
+    ];
+    if autostart_launch {
+        args.push("/MINIMIZED=1");
+    }
+    args
+}
+
+/// Installs a verified download from `download_verified`.
+///
+/// Installer-managed copies (`via_installer`): start the Setup installer
+/// silently and let it replace the files, refresh the uninstall registry
+/// entry and uninstaller, and relaunch the app (`installer_args`). The temp
+/// installer is left in place because it is running.
+///
+/// Portable copies: replace the running executable with `self-replace`,
+/// remove the temp file, and relaunch the new version.
 ///
 /// The caller must exit the current process right after this returns `Ok`
 /// (the `self-replace` helper waits for this process to shut down before it
-/// deletes the moved-aside old executable on Windows).
+/// deletes the moved-aside old executable on Windows, and Setup's
+/// `CloseApplications` handling closes this process before replacing it).
 ///
 /// # Errors
-/// Returns an error when the replacement or the relaunch fails.
-pub fn apply_update(downloaded: &Path, autostart_launch: bool) -> Result<(), String> {
-    self_replace::self_replace(downloaded)
+/// Returns an error when the replacement/installer start or the relaunch
+/// fails.
+pub fn apply_update(downloaded: &DownloadedUpdate, autostart_launch: bool) -> Result<(), String> {
+    if downloaded.via_installer {
+        std::process::Command::new(&downloaded.path)
+            .args(installer_args(autostart_launch))
+            .spawn()
+            .map_err(|err| format!("Cannot start the update installer: {err}"))?;
+        return Ok(());
+    }
+
+    self_replace::self_replace(&downloaded.path)
         .map_err(|err| format!("Cannot replace the application executable: {err}"))?;
-    let _ = std::fs::remove_file(downloaded);
+    let _ = std::fs::remove_file(&downloaded.path);
 
     let exe = std::env::current_exe()
         .map_err(|err| format!("Cannot locate the application executable: {err}"))?;
@@ -309,6 +446,90 @@ pub fn apply_update(downloaded: &Path, autostart_launch: bool) -> Result<(), Str
         .spawn()
         .map_err(|err| format!("Cannot relaunch after the update: {err}"))?;
     Ok(())
+}
+
+/// Per-user uninstall key Inno Setup writes for this app: the fixed `AppId`
+/// from `installer/svn-update-assistant.iss` plus Inno's `_is1` suffix.
+/// Windows Settings > Apps reads `DisplayVersion` from this key, so it must
+/// stay in sync with the `.iss` AppId.
+pub const UNINSTALL_KEY_PATH: &str = r"Software\Microsoft\Windows\CurrentVersion\Uninstall\{9549E34C-DA0F-43DD-90FF-163356B7397B}_is1";
+
+/// Registry value holding the version shown in Windows Settings > Apps.
+pub const DISPLAY_VERSION_VALUE: &str = "DisplayVersion";
+
+/// Whether the registered `DisplayVersion` must be rewritten to `current`.
+/// A missing value inside our (GUID-keyed) uninstall entry also needs one.
+pub fn display_version_needs_update(registered: Option<&str>, current: &str) -> bool {
+    registered.is_none_or(|value| value.trim() != current.trim())
+}
+
+/// Rewrites the uninstall entry's `DisplayVersion` to the running version
+/// and returns `Ok(true)` when it changed.
+///
+/// This heals copies updated before installer-managed updates existed: they
+/// self-replaced the exe while this registry value (and the uninstaller)
+/// stayed at the install-time version. Only an installer-managed copy (see
+/// `is_installer_managed`) is healed — a portable copy has no uninstall
+/// entry, and a moved installed exe must not rewrite the version of the
+/// copy still sitting in the install folder. Newer installer-managed
+/// updates refresh the whole entry (and the uninstaller) through Setup, so
+/// after an update this normally finds the value already current.
+///
+/// # Errors
+/// Registry failures are returned as strings for the log; no entry (a
+/// portable copy) is `Ok(false)`, not an error.
+pub fn sync_display_version() -> Result<bool, String> {
+    let exe = std::env::current_exe()
+        .map_err(|err| format!("Cannot locate the application executable: {err}"))?;
+    if !is_installer_managed(&exe) {
+        return Ok(false);
+    }
+    write_display_version(
+        UNINSTALL_KEY_PATH,
+        DISPLAY_VERSION_VALUE,
+        env!("CARGO_PKG_VERSION"),
+    )
+}
+
+/// Writes `version` as the `DisplayVersion` under `key_path` when it
+/// differs, returning whether it changed. A missing key (not installed via
+/// Setup) is `Ok(false)`.
+#[cfg(windows)]
+fn write_display_version(key_path: &str, value_name: &str, version: &str) -> Result<bool, String> {
+    use winreg::enums::{HKEY_CURRENT_USER, KEY_READ, KEY_WRITE};
+    use winreg::RegKey;
+
+    let hkcu = RegKey::predef(HKEY_CURRENT_USER);
+    let key = match hkcu.open_subkey_with_flags(key_path, KEY_READ | KEY_WRITE) {
+        Ok(key) => key,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(err) => {
+            return Err(format!(
+                "Cannot open the Windows uninstall registry key: {err}"
+            ))
+        }
+    };
+    let registered: Option<String> = match key.get_value(value_name) {
+        Ok(value) => Some(value),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => None,
+        Err(err) => return Err(format!("Cannot read the Windows install version: {err}")),
+    };
+    if !display_version_needs_update(registered.as_deref(), version) {
+        return Ok(false);
+    }
+    key.set_value(value_name, &version)
+        .map_err(|err| format!("Cannot write the Windows install version: {err}"))?;
+    Ok(true)
+}
+
+/// Windows-only registry update; elsewhere there is no uninstall entry.
+#[cfg(not(windows))]
+fn write_display_version(
+    _key_path: &str,
+    _value_name: &str,
+    _version: &str,
+) -> Result<bool, String> {
+    Ok(false)
 }
 
 #[cfg(test)]
@@ -357,6 +578,94 @@ mod tests {
             "https://example.invalid/SHA256SUMS.txt"
         );
         assert_eq!(update.portable_size, Some(123_456));
+        // The sample release carries the Setup asset for its own version.
+        assert_eq!(
+            update.installer_name.as_deref(),
+            Some("SVN-Update-Assistant-Setup-0.2.0.exe")
+        );
+        assert_eq!(
+            update.installer_url.as_deref(),
+            Some("https://example.invalid/setup.exe")
+        );
+        assert_eq!(update.installer_size, Some(999));
+    }
+
+    #[test]
+    fn release_without_setup_asset_falls_back_to_portable() {
+        let mut release = sample_release("v0.2.0");
+        release
+            .assets
+            .retain(|asset| !asset.name.starts_with(SETUP_ASSET_PREFIX));
+        let update = available_update("0.1.0", &release)
+            .unwrap()
+            .expect("portable update must still be offered without a Setup asset");
+        assert!(update.installer_url.is_none());
+        assert!(update.installer_name.is_none());
+        assert!(update.installer_size.is_none());
+    }
+
+    #[test]
+    fn setup_asset_name_uses_the_release_contract() {
+        assert_eq!(
+            setup_asset_name(&Version::parse("0.3.0").unwrap()),
+            "SVN-Update-Assistant-Setup-0.3.0.exe"
+        );
+    }
+
+    #[test]
+    fn installer_args_run_silently_and_relaunch() {
+        assert_eq!(
+            installer_args(false),
+            vec![
+                "/VERYSILENT",
+                "/SUPPRESSMSGBOXES",
+                "/NORESTART",
+                "/RELAUNCH=1"
+            ]
+        );
+        assert_eq!(
+            installer_args(true),
+            vec![
+                "/VERYSILENT",
+                "/SUPPRESSMSGBOXES",
+                "/NORESTART",
+                "/RELAUNCH=1",
+                "/MINIMIZED=1"
+            ]
+        );
+    }
+
+    #[test]
+    fn display_version_sync_only_rewrites_a_stale_value() {
+        assert!(display_version_needs_update(None, "0.3.0"));
+        assert!(display_version_needs_update(Some("0.2.0"), "0.3.0"));
+        assert!(!display_version_needs_update(Some("0.3.0"), "0.3.0"));
+        assert!(!display_version_needs_update(Some(" 0.3.0 "), "0.3.0"));
+    }
+
+    #[test]
+    fn installer_managed_detection_uses_the_uninstaller_sibling() {
+        let dir = tempfile::tempdir().unwrap();
+        let exe = dir.path().join(PORTABLE_ASSET_NAME);
+        assert!(
+            !is_installer_managed(&exe),
+            "portable copy has no uninstaller"
+        );
+
+        std::fs::write(dir.path().join("unins000.exe"), b"fake").unwrap();
+        assert!(
+            is_installer_managed(&exe),
+            "Inno writes unins000.exe next to the installed exe"
+        );
+
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("UNINS001.EXE"), b"fake").unwrap();
+        assert!(is_installer_managed(&dir.path().join(PORTABLE_ASSET_NAME)));
+
+        // Unrelated files must not mark a portable copy as installed.
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("unins-notes.txt"), b"fake").unwrap();
+        assert!(!is_installer_managed(&dir.path().join(PORTABLE_ASSET_NAME)));
     }
 
     #[test]
@@ -570,8 +879,110 @@ ABCDEF0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF0123456789  SVN-Update-Ass
         assert_eq!(update.version.to_string(), "9.9.9");
 
         let downloaded = download_verified(&update).await.unwrap();
-        assert_eq!(std::fs::read(&downloaded).unwrap(), exe_bytes);
-        let _ = std::fs::remove_file(&downloaded);
+        assert!(!downloaded.via_installer);
+        assert_eq!(std::fs::read(&downloaded.path).unwrap(), exe_bytes);
+        let _ = std::fs::remove_file(&downloaded.path);
+    }
+
+    #[tokio::test]
+    async fn installer_download_is_verified_against_the_setup_checksum() {
+        let setup_bytes = b"fake setup installer content".to_vec();
+        let setup_hash = sha256_hex(&setup_bytes);
+        let setup_for_server = setup_bytes.clone();
+        let hash_for_server = setup_hash.clone();
+        // Bind first so the served release JSON can embed the real base URL.
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let base = format!("http://{addr}");
+        let server_base = base.clone();
+        std::thread::spawn(move || {
+            for _ in 0..3 {
+                let Ok((mut stream, _)) = listener.accept() else {
+                    return;
+                };
+                let mut buf = [0u8; 16384];
+                let n = stream.read(&mut buf).unwrap_or(0);
+                let request = String::from_utf8_lossy(&buf[..n]).to_string();
+                let path = request.split_whitespace().nth(1).unwrap_or("/").to_string();
+                let (status, body): (&str, Vec<u8>) = if path == "/latest" {
+                    let json = format!(
+                        r#"{{"tag_name":"v9.9.9","assets":[
+                            {{"name":"svn-update-assistant.exe","browser_download_url":"{server_base}/app.exe"}},
+                            {{"name":"SVN-Update-Assistant-Setup-9.9.9.exe","browser_download_url":"{server_base}/setup.exe","size":{}}},
+                            {{"name":"SHA256SUMS.txt","browser_download_url":"{server_base}/SHA256SUMS.txt"}}
+                        ]}}"#,
+                        setup_for_server.len()
+                    );
+                    ("200 OK", json.into_bytes())
+                } else if path == "/SHA256SUMS.txt" {
+                    (
+                        "200 OK",
+                        format!("{hash_for_server}  SVN-Update-Assistant-Setup-9.9.9.exe\n")
+                            .into_bytes(),
+                    )
+                } else if path == "/setup.exe" {
+                    ("200 OK", setup_for_server.clone())
+                } else {
+                    ("404 Not Found", b"not found".to_vec())
+                };
+                let response = format!(
+                    "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                let _ = stream.write_all(response.as_bytes());
+                let _ = stream.write_all(&body);
+            }
+        });
+
+        let update = check_latest_from(&format!("{base}/latest"), "0.1.0")
+            .await
+            .unwrap()
+            .expect("v9.9.9 must be offered over 0.1.0");
+        assert_eq!(
+            update.installer_name.as_deref(),
+            Some("SVN-Update-Assistant-Setup-9.9.9.exe")
+        );
+
+        // Installer-managed copy: download the Setup asset, checked against
+        // the Setup line of SHA256SUMS.txt (not the portable line).
+        let downloaded = download_verified_with(&update, true).await.unwrap();
+        assert!(downloaded.via_installer);
+        assert_eq!(
+            downloaded.path.file_name().unwrap(),
+            "SVN-Update-Assistant-Setup-9.9.9.exe"
+        );
+        assert_eq!(std::fs::read(&downloaded.path).unwrap(), setup_bytes);
+        let _ = std::fs::remove_file(&downloaded.path);
+    }
+
+    #[tokio::test]
+    async fn installer_choice_without_setup_asset_downloads_the_portable_exe() {
+        let exe_bytes = b"fake portable exe content".to_vec();
+        let hash = sha256_hex(&exe_bytes);
+        let base = start_server(vec![
+            (
+                "/SHA256SUMS.txt".to_string(),
+                format!("{hash}  svn-update-assistant.exe\n").into_bytes(),
+            ),
+            ("/app.exe".to_string(), exe_bytes.clone()),
+        ]);
+        let update = UpdateInfo {
+            version: Version::parse("9.9.9").unwrap(),
+            tag: "v9.9.9".to_string(),
+            portable_url: format!("{base}/app.exe"),
+            checksums_url: format!("{base}/SHA256SUMS.txt"),
+            portable_size: None,
+            installer_url: None,
+            installer_name: None,
+            installer_size: None,
+        };
+
+        // Even when an installer update is requested, a release without the
+        // Setup asset falls back to the verified portable exe.
+        let downloaded = download_verified_with(&update, true).await.unwrap();
+        assert!(!downloaded.via_installer);
+        assert_eq!(std::fs::read(&downloaded.path).unwrap(), exe_bytes);
+        let _ = std::fs::remove_file(&downloaded.path);
     }
 
     #[tokio::test]
@@ -609,8 +1020,43 @@ ABCDEF0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF0123456789  SVN-Update-Ass
             portable_url: format!("{base}/app.exe"),
             checksums_url: format!("{base}/SHA256SUMS.txt"),
             portable_size: None,
+            installer_url: None,
+            installer_name: None,
+            installer_size: None,
         };
         let err = download_verified(&update).await.unwrap_err();
         assert!(err.contains("checksum mismatch"), "{err}");
+    }
+
+    /// Manual registry smoke test. Writes and rewrites a test-only value
+    /// under a test-only uninstall subkey in HKCU; the real app uninstall
+    /// entry is never touched.
+    #[cfg(windows)]
+    #[test]
+    #[ignore = "writes to the real HKCU registry (test subkey only)"]
+    fn registry_display_version_smoke() {
+        use winreg::enums::{HKEY_CURRENT_USER, KEY_READ};
+        use winreg::RegKey;
+
+        const TEST_KEY: &str =
+            r"Software\Microsoft\Windows\CurrentVersion\Uninstall\SVN Update Assistant (test)";
+        const TEST_VALUE: &str = "DisplayVersion (test)";
+
+        let hkcu = RegKey::predef(HKEY_CURRENT_USER);
+        // Start clean in case a previous manual run panicked mid-test.
+        let _ = hkcu.delete_subkey_all(TEST_KEY);
+        hkcu.create_subkey(TEST_KEY).unwrap();
+
+        // A missing value inside the entry is written once...
+        assert!(write_display_version(TEST_KEY, TEST_VALUE, "0.2.0").unwrap());
+        // ...and rewriting the same version is a no-op.
+        assert!(!write_display_version(TEST_KEY, TEST_VALUE, "0.2.0").unwrap());
+
+        // A stale recorded version (the self-replaced-copy case) is corrected.
+        assert!(write_display_version(TEST_KEY, TEST_VALUE, "0.3.0").unwrap());
+        let key = hkcu.open_subkey_with_flags(TEST_KEY, KEY_READ).unwrap();
+        assert_eq!(key.get_value::<String, _>(TEST_VALUE).unwrap(), "0.3.0");
+
+        hkcu.delete_subkey_all(TEST_KEY).unwrap();
     }
 }

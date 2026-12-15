@@ -15,8 +15,9 @@
  * Flow: `main` pre-loads the persisted config (`config.rs`) so the initial
  * window visibility is deterministic, then `boot` scans parent folders
  * (`scanner.rs`), prunes old logs (`log.rs`), creates the tray icon
- * (`tray.rs`), refreshes the autostart entry (`autostart.rs`), arms the
- * startup auto-update, and schedules the app update check (`updater.rs`).
+ * (`tray.rs`), refreshes the autostart entry (`autostart.rs`) and the
+ * recorded Windows install version (`updater.rs`), arms the startup
+ * auto-update, and schedules the app update check.
  * Runs execute in `worker.rs`/`runner.rs` and stream
  * events back; toast (`notify.rs`) and webhook (`webhook.rs`) side effects
  * are fired from `update` as tasks so they never block the UI or abort a run.
@@ -305,7 +306,7 @@ enum Message {
     /// User-confirmed install of the available app update.
     InstallAppUpdate,
     /// Result of downloading + verifying the update (`updater::download_verified`).
-    AppUpdateDownloaded(Result<PathBuf, String>),
+    AppUpdateDownloaded(Result<updater::DownloadedUpdate, String>),
     AutoCheckUpdatesToggled(bool),
     WorkerProgress(WorkerEvent),
     WorkerFinished(Result<(), String>),
@@ -404,6 +405,21 @@ impl App {
             if let Err(err) = autostart::heal_if_enabled(true) {
                 app.add_log(&format!(
                     "Could not refresh the Windows startup entry: {err}"
+                ));
+            }
+        }
+
+        // Copies that self-replaced before installer-managed updates left
+        // the Windows install version at the install-time value; refresh it
+        // for installer-managed copies (a no-op otherwise).
+        match updater::sync_display_version() {
+            Ok(true) => {
+                app.add_log("Updated the Windows install version to match this release.");
+            }
+            Ok(false) => {}
+            Err(err) => {
+                app.add_log(&format!(
+                    "Could not refresh the Windows install version: {err}"
                 ));
             }
         }
@@ -1317,7 +1333,18 @@ impl App {
                 self.app_update_busy = false;
                 match result {
                     Ok(downloaded) => {
-                        self.add_log("App update downloaded and verified; installing.");
+                        // Installer-managed copies run the verified Setup
+                        // silently, which refreshes the uninstaller and the
+                        // Windows install version; portable copies replace
+                        // the exe. Either way this process exits next and
+                        // the new version relaunches.
+                        if downloaded.via_installer {
+                            self.add_log(
+                                "App update downloaded and verified; launching the installer.",
+                            );
+                        } else {
+                            self.add_log("App update downloaded and verified; installing.");
+                        }
                         self.app_update_status = "Installing update...".to_string();
                         // Relaunch passes --minimized only for a real
                         // autostart launch, so the SVN startup auto-update
@@ -2580,6 +2607,9 @@ mod tests {
             portable_url: "https://example.invalid/svn-update-assistant.exe".to_string(),
             checksums_url: "https://example.invalid/SHA256SUMS.txt".to_string(),
             portable_size: Some(42),
+            installer_url: None,
+            installer_name: None,
+            installer_size: None,
         }
     }
 

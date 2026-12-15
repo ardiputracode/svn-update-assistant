@@ -90,11 +90,11 @@ Download [update-all-SVN.bat](update-all-SVN.bat) and place it in the parent fol
 
 When **Settings > Updates > Automatically check for app updates** is enabled (the default), the app checks GitHub Releases 10 seconds after launch. A newer version is reported in Settings and in a toast. Nothing is installed until you click **Install update**.
 
-The downloaded executable is verified against `SHA256SUMS.txt` before it replaces the current executable and relaunches the app. Installation is blocked while an SVN update run is active. The batch script is not updated automatically.
+The download is verified against `SHA256SUMS.txt` before anything is installed. A copy installed by the Setup program then updates by silently running the new Setup, which replaces the program files, refreshes the uninstaller, and updates the version shown in **Windows Settings > Apps**; a portable copy updates by replacing its own executable. Either way the app relaunches afterwards. Installation is blocked while an SVN update run is active. The batch script is not updated automatically.
 
 ### Uninstalling
 
-Use the uninstaller in **Windows Settings > Apps** or the install folder's `unins000.exe`. It removes the program files, shortcuts, and the app's Windows autostart entry. During uninstall you can also tick **Also delete configuration and logs** (unticked by default) to permanently remove `config.json` and the daily logs from AppData; leave it unticked to keep them for a future installation. Silent uninstall always keeps them.
+Use the uninstaller in **Windows Settings > Apps** or the install folder's `unins000.exe`. If the app is running (including minimized to the system tray), the uninstaller stops it first, then removes the program files, shortcuts, and the app's Windows autostart entry. During uninstall you can also tick **Also delete configuration and logs** (unticked by default) to permanently remove `config.json` and the daily logs from AppData; leave it unticked to keep them for a future installation. Silent uninstall always keeps them.
 
 ## Usage
 

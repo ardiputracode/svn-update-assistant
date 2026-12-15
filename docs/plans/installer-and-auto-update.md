@@ -50,6 +50,6 @@ Code signing, delta updates, beta channel, rollback UI, all-users install, singl
 1. Unsigned binaries may trigger SmartScreen/AV warnings; checksums help integrity, not authenticity. Authenticode is deferred unless a certificate is provided.
 2. Self-replace needs a writable exe path; protected folders fail. No single-instance guard means two instances could race during update.
 3. No rollback: `releases/latest` reaches everyone immediately. Mitigate with tests, checksums, and a manual smoke pass; a staged channel is future work.
-4. Apps & Features keeps the initial install version after an in-app update (cosmetic) unless registry `DisplayVersion` syncing is added later.
+4. Apps & Features keeps the initial install version after an in-app update (cosmetic) unless registry `DisplayVersion` syncing is added later. (Fixed in 0.4.0: installer-managed copies now update through the verified Setup asset silently — refreshing the uninstall entry and uninstaller — with a startup `DisplayVersion` heal for copies updated before the fix; portable copies still self-replace.)
 5. Logo compatibility: tray decoding expects a 32-bpp frame; the 32x32 asset is derived and verified during task 1.
 - Open: code signing now or later; confirm the current `assets/icon.ico` placeholder is fully replaced by the new logo.
