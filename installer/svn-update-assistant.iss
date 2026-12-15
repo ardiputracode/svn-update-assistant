@@ -3,9 +3,10 @@
 ; folder (no administrator rights), creating Start Menu and optional desktop
 ; shortcuts, registering the uninstaller, and showing the custom app icon.
 ; Flow: Built by installer/build-installer.ps1 (locally and in CI). The app's
-; self-update runs this Setup silently with /RELAUNCH=1 (and /MINIMIZED=1 for
-; an autostart launch) for installer-managed copies, which refreshes the
-; uninstall entry/uninstaller and relaunches the app from [Code] below.
+; self-update runs this Setup silently for installer-managed copies after
+; leaving a relaunch marker in the registry (holding --minimized for an
+; autostart launch); Setup consumes the marker and relaunches the app from
+; [Code] below, refreshing the uninstall entry/uninstaller.
 ; Uninstall first force-terminates any running app instance (including a
 ; tray-resident or portable one), then removes the app-owned HKCU Run value
 ; and, only when the user ticks the opt-in checkbox in the uninstall prompt,
@@ -72,6 +73,24 @@ Filename: "{app}\{#MyAppExeName}"; Description: "Launch SVN Update Assistant"; F
 [Code]
 var
   DeleteUserDataOnUninstall: Boolean;
+  UpdateRelaunchPending: Boolean;
+  UpdateRelaunchParams: String;
+
+// Consumes the relaunch marker the in-app updater leaves in the registry
+// before running this Setup silently. The marker holds the arguments for
+// relaunching the app after install ("" or "--minimized"). Deleting it
+// here means a later manual Setup run never relaunches by accident.
+function InitializeSetup: Boolean;
+begin
+  Result := True;
+  UpdateRelaunchParams := '';
+  UpdateRelaunchPending := RegQueryStringValue(HKEY_CURRENT_USER,
+    'Software\SVN Update Assistant\Update', 'RelaunchAfterUpdate',
+    UpdateRelaunchParams);
+  if UpdateRelaunchPending then
+    RegDeleteValue(HKEY_CURRENT_USER,
+      'Software\SVN Update Assistant\Update', 'RelaunchAfterUpdate');
+end;
 
 // Force-terminates every running SVN Update Assistant process before the
 // uninstaller removes files. CloseApplications only covers Setup installs,
@@ -183,26 +202,18 @@ end;
 // started from an autostart launch); the interactive [Run] entry is skipped
 // in silent mode, so without this step the app would stay closed after
 // updating. Manual Setup runs pass neither parameter and are unaffected.
-// Whether the Setup command line carries /<Name> (the in-app updater
-// passes /RELAUNCH=1, and /MINIMIZED=1 for an autostart launch). Inno
-// Setup has no command-line-parameter lookup function, so the raw
-// command line is searched instead.
-function HasCmdLineParam(const Name: String): Boolean;
-begin
-  Result := Pos('/' + Uppercase(Name), Uppercase(CmdLine())) > 0;
-end;
-
+// Relaunches the app after a silent in-app update, using the marker
+// InitializeSetup consumed from the registry. The interactive [Run]
+// entry is skipped in silent mode, so without this step the app would
+// stay closed after updating. Manual Setup runs find no marker and are
+// unaffected.
 procedure CurStepChanged(CurStep: TSetupStep);
 var
   ResultCode: Integer;
 begin
-  if (CurStep = ssPostInstall) and HasCmdLineParam('RELAUNCH') then
-  begin
-    if HasCmdLineParam('MINIMIZED') then
-      Exec(ExpandConstant('{app}\{#MyAppExeName}'), '--minimized', '', SW_SHOW, ewNoWait, ResultCode)
-    else
-      Exec(ExpandConstant('{app}\{#MyAppExeName}'), '', '', SW_SHOW, ewNoWait, ResultCode);
-  end;
+  if (CurStep = ssPostInstall) and UpdateRelaunchPending then
+    Exec(ExpandConstant('{app}\{#MyAppExeName}'), UpdateRelaunchParams, '',
+      SW_SHOW, ewNoWait, ResultCode);
 end;
 
 procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);

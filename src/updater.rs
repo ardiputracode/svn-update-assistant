@@ -391,28 +391,82 @@ pub fn relaunch_args(autostart_launch: bool) -> Vec<&'static str> {
 /// Arguments for silently running the verified Setup installer.
 ///
 /// The click on "Install update" is the user's confirmation, so no wizard
-/// is shown. `/RELAUNCH=1` asks the post-install step in
-/// `installer/svn-update-assistant.iss` to relaunch the app (the interactive
-/// `[Run]` entry is skipped in silent mode); `/MINIMIZED=1` preserves a real
-/// autostart launch exactly like `relaunch_args`.
-pub fn installer_args(autostart_launch: bool) -> Vec<&'static str> {
-    let mut args = vec![
-        "/VERYSILENT",
-        "/SUPPRESSMSGBOXES",
-        "/NORESTART",
-        "/RELAUNCH=1",
-    ];
-    if autostart_launch {
-        args.push("/MINIMIZED=1");
-    }
-    args
+/// is shown. Relaunching after the silent install is not a Setup command
+/// line parameter (Inno Setup offers no way to read one back); instead
+/// `apply_update` leaves a relaunch marker in the registry that the
+/// post-install step in `installer/svn-update-assistant.iss` consumes.
+pub fn installer_args() -> Vec<&'static str> {
+    vec!["/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART"]
 }
+
+/// Registry key holding the relaunch marker for a silent Setup update.
+/// Setup reads and deletes the value in `InitializeSetup`, then relaunches
+/// the app with it after installing; a manual Setup run finds no marker.
+pub const RELAUNCH_MARKER_KEY_PATH: &str = r"Software\SVN Update Assistant\Update";
+
+/// Registry value holding the relaunch arguments (`""` or `"--minimized"`).
+pub const RELAUNCH_MARKER_VALUE_NAME: &str = "RelaunchAfterUpdate";
+
+/// Relaunch arguments stored in the marker: `--minimized` only for a real
+/// autostart launch, exactly like `relaunch_args`.
+pub fn relaunch_marker_value(autostart_launch: bool) -> &'static str {
+    if autostart_launch {
+        "--minimized"
+    } else {
+        ""
+    }
+}
+
+/// Writes the relaunch marker consumed by the Setup post-install step.
+///
+/// # Errors
+/// Registry failures are returned as strings for the log; no installer is
+/// started without a marker, because the app would stay closed.
+#[cfg(windows)]
+fn write_relaunch_marker(autostart_launch: bool) -> Result<(), String> {
+    use winreg::enums::{HKEY_CURRENT_USER, KEY_WRITE};
+    use winreg::RegKey;
+
+    let hkcu = RegKey::predef(HKEY_CURRENT_USER);
+    let (key, _) = hkcu
+        .create_subkey_with_flags(RELAUNCH_MARKER_KEY_PATH, KEY_WRITE)
+        .map_err(|err| format!("Cannot open the update marker registry key: {err}"))?;
+    key.set_value(
+        RELAUNCH_MARKER_VALUE_NAME,
+        &relaunch_marker_value(autostart_launch),
+    )
+    .map_err(|err| format!("Cannot write the update relaunch marker: {err}"))
+}
+
+/// Installer updates are a Windows-only path (Inno Setup).
+#[cfg(not(windows))]
+fn write_relaunch_marker(_autostart_launch: bool) -> Result<(), String> {
+    Err("Installer updates are only available on Windows.".to_string())
+}
+
+/// Best-effort removal of the relaunch marker (used when the installer
+/// cannot be started, so a later manual Setup run does not relaunch).
+#[cfg(windows)]
+fn clear_relaunch_marker() {
+    use winreg::enums::{HKEY_CURRENT_USER, KEY_WRITE};
+    use winreg::RegKey;
+
+    let hkcu = RegKey::predef(HKEY_CURRENT_USER);
+    if let Ok(key) = hkcu.open_subkey_with_flags(RELAUNCH_MARKER_KEY_PATH, KEY_WRITE) {
+        let _ = key.delete_value(RELAUNCH_MARKER_VALUE_NAME);
+    }
+}
+
+/// Installer updates are a Windows-only path (Inno Setup).
+#[cfg(not(windows))]
+fn clear_relaunch_marker() {}
 
 /// Installs a verified download from `download_verified`.
 ///
-/// Installer-managed copies (`via_installer`): start the Setup installer
-/// silently and let it replace the files, refresh the uninstall registry
-/// entry and uninstaller, and relaunch the app (`installer_args`). The temp
+/// Installer-managed copies (`via_installer`): leave the relaunch marker
+/// (see `installer_args`), start the Setup installer silently, and let it
+/// replace the files, refresh the uninstall registry entry and
+/// uninstaller, consume the marker, and relaunch the app. The temp
 /// installer is left in place because it is running.
 ///
 /// Portable copies: replace the running executable with `self-replace`,
@@ -428,10 +482,16 @@ pub fn installer_args(autostart_launch: bool) -> Vec<&'static str> {
 /// fails.
 pub fn apply_update(downloaded: &DownloadedUpdate, autostart_launch: bool) -> Result<(), String> {
     if downloaded.via_installer {
-        std::process::Command::new(&downloaded.path)
-            .args(installer_args(autostart_launch))
+        // The marker must exist before Setup starts; it is consumed by
+        // Setup's InitializeSetup, so a failed spawn clears it again.
+        write_relaunch_marker(autostart_launch)?;
+        if let Err(err) = std::process::Command::new(&downloaded.path)
+            .args(installer_args())
             .spawn()
-            .map_err(|err| format!("Cannot start the update installer: {err}"))?;
+        {
+            clear_relaunch_marker();
+            return Err(format!("Cannot start the update installer: {err}"));
+        }
         return Ok(());
     }
 
@@ -613,26 +673,17 @@ mod tests {
     }
 
     #[test]
-    fn installer_args_run_silently_and_relaunch() {
+    fn installer_args_run_silently_without_a_wizard() {
         assert_eq!(
-            installer_args(false),
-            vec![
-                "/VERYSILENT",
-                "/SUPPRESSMSGBOXES",
-                "/NORESTART",
-                "/RELAUNCH=1"
-            ]
+            installer_args(),
+            vec!["/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART"]
         );
-        assert_eq!(
-            installer_args(true),
-            vec![
-                "/VERYSILENT",
-                "/SUPPRESSMSGBOXES",
-                "/NORESTART",
-                "/RELAUNCH=1",
-                "/MINIMIZED=1"
-            ]
-        );
+    }
+
+    #[test]
+    fn relaunch_marker_passes_minimized_only_for_autostart_launches() {
+        assert_eq!(relaunch_marker_value(true), "--minimized");
+        assert_eq!(relaunch_marker_value(false), "");
     }
 
     #[test]
