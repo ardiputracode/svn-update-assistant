@@ -9,6 +9,8 @@ All notable changes to this project are documented here.
 - Changed project license from MIT to GNU General Public License v3.0 only
   (GPL-3.0-only). Updated Cargo package license metadata, the `LICENSE`
   file, and project documentation to reflect the new license.
+- App credit footer now shows the GPL license (`Licensed under GNU GPL
+  v3.0`) alongside the author credit and repository path.
 
 ### Notes
 
