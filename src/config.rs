@@ -72,10 +72,54 @@ pub struct ProjectSettings {
     pub label: Option<String>,
 }
 
+/// Delivery format for webhook POSTs. Serialized as stable snake_case
+/// strings so existing config files keep working across versions; configs
+/// without the field default to `Generic`.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WebhookPlatform {
+    /// POST the generic camelCase JSON payload (`src/webhook.rs`).
+    #[default]
+    Generic,
+    /// POST a Discord webhook body (one embed per event).
+    Discord,
+}
+
+impl WebhookPlatform {
+    /// All platforms, used by the settings pick list.
+    pub fn all() -> [Self; 2] {
+        [Self::Generic, Self::Discord]
+    }
+
+    /// Short label shown in the UI and used as the pick list text.
+    pub fn label(&self) -> &'static str {
+        match self {
+            Self::Generic => "Generic webhook",
+            Self::Discord => "Discord",
+        }
+    }
+
+    /// Placeholder text for the webhook URL field for this platform.
+    pub fn url_placeholder(&self) -> &'static str {
+        match self {
+            Self::Generic => "https://example.com/hook",
+            Self::Discord => "https://discord.com/api/webhooks/...",
+        }
+    }
+}
+
+impl std::fmt::Display for WebhookPlatform {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.label())
+    }
+}
+
 /// Generic webhook settings. The payload is built in `webhook.rs`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WebhookSettings {
     pub enabled: bool,
+    #[serde(default)]
+    pub platform: WebhookPlatform,
     #[serde(default)]
     pub url: String,
     /// Event names that trigger a POST: "project_finished" / "run_finished".
@@ -92,6 +136,7 @@ impl Default for WebhookSettings {
     fn default() -> Self {
         Self {
             enabled: false,
+            platform: WebhookPlatform::default(),
             url: String::new(),
             events: vec!["project_finished".to_string(), "run_finished".to_string()],
             timeout_secs: default_webhook_timeout_secs(),
@@ -306,6 +351,7 @@ mod tests {
             NotificationMode::FailuresAndSummary
         );
         assert!(!config.webhook.enabled);
+        assert_eq!(config.webhook.platform, WebhookPlatform::Generic);
         assert_eq!(config.log_retention_days, 30);
         assert!(!config.auto_start);
         assert!(!config.start_minimized);
@@ -329,6 +375,7 @@ mod tests {
         config.tortoise_proc_path = PathBuf::from(r"D:\Tools\TortoiseProc.exe");
         config.notification_mode = NotificationMode::Every;
         config.webhook.enabled = true;
+        config.webhook.platform = WebhookPlatform::Discord;
         config.webhook.url = "https://example.invalid/hook".to_string();
         config.webhook.events = vec!["run_finished".to_string()];
         config.webhook.timeout_secs = 9;
@@ -341,6 +388,10 @@ mod tests {
         config.set_project_enabled(Path::new(r"D:\All Projects\Alpha"), false);
 
         let json = serde_json::to_string_pretty(&config).unwrap();
+        assert!(
+            json.contains(r#""platform": "discord""#),
+            "platform must serialize as stable snake_case: {json}"
+        );
         let restored: AppConfig = serde_json::from_str(&json).unwrap();
         assert_eq!(config, restored);
     }
@@ -365,6 +416,16 @@ mod tests {
             config.auto_check_updates,
             "legacy files without the field must default to checking for updates"
         );
+    }
+
+    #[test]
+    fn legacy_webhook_without_platform_defaults_to_generic() {
+        // Config files written before the platform field existed must keep
+        // sending the generic payload.
+        let json = r#"{"webhook":{"enabled":true,"url":"https://example.com/hook","events":["run_finished"]}}"#;
+        let config: AppConfig = serde_json::from_str(json).unwrap();
+        assert_eq!(config.webhook.platform, WebhookPlatform::Generic);
+        assert_eq!(config.webhook.timeout_secs, 5);
     }
 
     #[test]

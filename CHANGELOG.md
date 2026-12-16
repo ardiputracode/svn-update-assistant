@@ -4,6 +4,15 @@ All notable changes to this project are documented here.
 
 ## Unreleased
 
+## 0.4.5 - 2026-12-16
+
+### Added
+
+- Webhook platform picker (Generic / Discord) in Settings: Discord sends one
+  formatted embed per finished project/run; generic JSON behavior is
+  unchanged. Legacy `config.json` files without the `platform` field keep
+  sending as Generic.
+
 ### Changed
 
 - Changed project license from MIT to GNU General Public License v3.0 only

@@ -34,7 +34,7 @@ mod updater;
 mod webhook;
 mod worker;
 
-use config::{AppConfig, NotificationMode};
+use config::{AppConfig, NotificationMode, WebhookPlatform};
 use iced::futures::SinkExt;
 use iced::widget::{
     button, checkbox, column, container, pick_list, row, scrollable, text, text_input, Column,
@@ -278,6 +278,7 @@ enum Message {
     TortoisePathSubmitted,
     NotificationModeChanged(NotificationMode),
     WebhookEnabledToggled(bool),
+    WebhookPlatformChanged(WebhookPlatform),
     WebhookUrlChanged(String),
     WebhookUrlSubmitted,
     WebhookProjectToggled(bool),
@@ -1031,6 +1032,12 @@ impl App {
                 self.persist();
                 Task::none()
             }
+            Message::WebhookPlatformChanged(platform) => {
+                self.config.webhook.platform = platform;
+                self.persist();
+                self.add_log(&format!("Webhook platform: {}", platform.label()));
+                Task::none()
+            }
             Message::WebhookUrlChanged(value) => {
                 self.webhook_url_text = value;
                 Task::none()
@@ -1151,7 +1158,14 @@ impl App {
                         .events
                         .push(webhook::EVENT_RUN_FINISHED.to_string());
                 }
-                self.add_log(&format!("Sending test webhook to {} ...", settings.url));
+                // A Discord webhook URL contains a secret token; keep it
+                // out of the log panel and daily log files.
+                let destination = if settings.platform == WebhookPlatform::Discord {
+                    "Discord webhook URL (hidden)".to_string()
+                } else {
+                    settings.url.clone()
+                };
+                self.add_log(&format!("Sending test webhook to {destination} ..."));
                 let trigger = self.run_trigger.clone();
                 Task::perform(
                     async move {
@@ -1772,6 +1786,21 @@ impl App {
         .placeholder("Notification mode")
         .width(220);
 
+        let webhook_platform_picker = pick_list(
+            WebhookPlatform::all(),
+            Some(self.config.webhook.platform),
+            Message::WebhookPlatformChanged,
+        )
+        .placeholder("Webhook platform")
+        .width(220);
+
+        let webhook_hint = match self.config.webhook.platform {
+            WebhookPlatform::Generic => "Posts the JSON payload to any HTTP endpoint.",
+            WebhookPlatform::Discord => {
+                "Sends one formatted embed per event to a Discord webhook URL."
+            }
+        };
+
         let settings = column![
             section_heading("Settings"),
             row![
@@ -1801,12 +1830,24 @@ impl App {
             .spacing(8)
             .align_y(Alignment::Center),
             row![
+                text("Webhook platform:").width(190),
+                webhook_platform_picker,
+                text(webhook_hint)
+                    .size(13)
+                    .style(|_theme| muted_text_style()),
+            ]
+            .spacing(8)
+            .align_y(Alignment::Center),
+            row![
                 checkbox(self.config.webhook.enabled)
                     .label("Webhook enabled")
                     .on_toggle(Message::WebhookEnabledToggled)
                     .size(17),
                 text("URL:").width(40),
-                text_input("https://example.com/hook", &self.webhook_url_text)
+                text_input(
+                    self.config.webhook.platform.url_placeholder(),
+                    &self.webhook_url_text,
+                )
                     .on_input(Message::WebhookUrlChanged)
                     .on_submit(Message::WebhookUrlSubmitted)
                     .width(Length::Fill)
@@ -2236,6 +2277,12 @@ mod tests {
 
         let _ = app.update(Message::WebhookEnabledToggled(true));
         assert!(app.config.webhook.enabled);
+
+        let _ = app.update(Message::WebhookPlatformChanged(WebhookPlatform::Discord));
+        assert_eq!(app.config.webhook.platform, WebhookPlatform::Discord);
+
+        let _ = app.update(Message::WebhookPlatformChanged(WebhookPlatform::Generic));
+        assert_eq!(app.config.webhook.platform, WebhookPlatform::Generic);
 
         let _ = app.update(Message::WebhookProjectToggled(true));
         assert!(app
