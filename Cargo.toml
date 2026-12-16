@@ -4,7 +4,7 @@ version = "0.4.0"
 edition = "2021"
 rust-version = "1.88"
 description = "Desktop GUI that sequentially updates first-level SVN working copies through TortoiseProc.exe"
-license = "MIT"
+license = "GPL-3.0-only"
 
 [[bin]]
 name = "svn-update-assistant"

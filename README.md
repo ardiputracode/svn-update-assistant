@@ -287,4 +287,8 @@ SVN Update Assistant is an independent tool and is not affiliated with Apache Su
 
 ## License
 
-This project is licensed under the MIT License. See [LICENSE](LICENSE) for details.
+SVN Update Assistant is licensed under the GNU General Public License v3.0 only (GPL-3.0-only).
+
+Copyright (C) 2026 Ardi Putra
+
+See the [LICENSE](LICENSE) file for the full license text.

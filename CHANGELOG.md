@@ -2,7 +2,23 @@
 
 All notable changes to this project are documented here.
 
+## Unreleased
+
+### Changed
+
+- Changed project license from MIT to GNU General Public License v3.0 only
+  (GPL-3.0-only). Updated Cargo package license metadata, the `LICENSE`
+  file, and project documentation to reflect the new license.
+
+### Notes
+
+- Future distributions will use GPL-3.0-only.
+- Previous versions, including 0.4.0, were originally distributed under the
+  MIT License. The 0.4.0 release and tag are kept as historical MIT releases.
+
 ## 0.4.0 - 2026-12-15
+
+_0.4.0 was distributed under the MIT License._
 
 ### Fixed
 

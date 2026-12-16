@@ -496,7 +496,7 @@ needs explicit approval.
 - Two TortoiseProc defaults must stay in sync: `update-all-SVN.bat:9` and
   `src/config.rs:16`. A user-changed GUI Settings path overrides the Rust default
   via `config.json` only.
-- License: the `LICENSE` file (MIT) matches `Cargo.toml:7` (`license = "MIT"`);
+- License: the `LICENSE` file (GPL-3.0-only) matches `Cargo.toml:7` (`license = "GPL-3.0-only"`);
   `README.md:288-290` links to it.
 - `src/main.rs` must keep `#![windows_subsystem = "windows"]` as its first line
   (`src/main.rs:1-5`); diagnostics go to the in-app log/daily file, not stdout/stderr.
