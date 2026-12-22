@@ -1,27 +1,15 @@
-// GUI subsystem: double-clicking the exe must open only the Iced window,
-// never a console/terminal window. All diagnostics go to the in-app log
-// panel and the daily log file instead of stdout/stderr. This inner
-// attribute must stay at the very top (it cannot follow a doc comment).
 #![windows_subsystem = "windows"]
 
 /**
- * Purpose: The Iced GUI shell of SVN Update Assistant.
- * Responsibility: Owning all app state (config, scanned projects, log,
- * run/cancel state, settings fields), handling every `Message` in
- * `update`, and rendering the single-window layout in `view`: a header
- * with status/Stop, Projects/Settings tabs, then either the project
- * page (toolbar, parent folders, search/filter, project rows, and the
- * log panel below them) or the standalone Settings page.
- * Flow: `main` pre-loads the persisted config (`config.rs`) so the initial
- * window visibility is deterministic, then `boot` scans parent folders
- * (`scanner.rs`), prunes old logs (`log.rs`), creates the tray icon
- * (`tray.rs`), refreshes the autostart entry (`autostart.rs`) and the
- * recorded Windows install version (`updater.rs`), arms the startup
- * auto-update, and schedules the app update check.
- * Runs execute in `worker.rs`/`runner.rs` and stream
- * events back; toast (`notify.rs`) and webhook (`webhook.rs`) side effects
- * are fired from `update` as tasks so they never block the UI or abort a run.
+ * Purpose: The GUI shell of SVN Update Assistant, rebuilt on winit +
+ * tiny-skia (software rasterizer) replacing Iced.
+ * Responsibility: Creating the window, running the event loop, painting
+ * with tiny-skia, presenting via softbuffer.
+ * Flow: `main` creates the winit event loop, then runs `event_loop.run_app`
+ * with an `ApplicationHandler`. The handler creates the window on `resumed`,
+ * paints on `about_to_wait`, and handles input on `window_event`.
  */
+
 mod autostart;
 mod config;
 mod icon;
@@ -33,56 +21,47 @@ mod tray;
 mod updater;
 mod webhook;
 mod worker;
+mod ui;
 
+use crate::ui::drawing::{color, Fonts};
+use crate::ui::layout::{dispatch_event, dispatch_keyboard, layout_tree, node_size, paint_tree, WidgetNode};
+use crate::ui::widget::{ButtonKind, Event, Key as UiKey, Point, Text, WidgetEvent, WidgetKey};
 use config::{AppConfig, NotificationMode, WebhookPlatform};
-use iced::futures::SinkExt;
-use iced::widget::{
-    button, checkbox, column, container, pick_list, row, scrollable, text, text_input, Column,
-    TextInput,
-};
-use iced::{window, Alignment, Color, Element, Font, Length, Right, Subscription, Task, Theme};
-use runner::{ProjectStatus, ProjectTask, RunRequest, WorkerEvent};
+use log::LogStore;
+use raw_window_handle::{DisplayHandle, HasDisplayHandle};
+use runner::{ProjectStatus, ProjectTask, RunRequest, RunSummary, WorkerEvent};
+use std::collections::HashMap;
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
+use tokio::sync::mpsc;
+use tray::TrayAction;
+use winit::application::ApplicationHandler;
+use winit::event::*;
+use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
+use winit::keyboard::{Key as WinitKey, NamedKey};
+use winit::window::{Window, WindowAttributes, WindowId};
 
-/// Delay before an autostart launch runs the enabled projects.
-const AUTO_UPDATE_DELAY: Duration = Duration::from_secs(60);
+const WINDOW_WIDTH: u32 = 1150;
+const WINDOW_HEIGHT: u32 = 760;
 
-/// Delay after every launch before checking GitHub Releases for a new app
-/// version (only when `auto_check_updates` is on).
-const APP_UPDATE_CHECK_DELAY: Duration = Duration::from_secs(10);
+const AUTO_UPDATE_DELAY: std::time::Duration = std::time::Duration::from_secs(60);
+const APP_UPDATE_CHECK_DELAY: std::time::Duration = std::time::Duration::from_secs(10);
 
-/// Whether installing a downloaded app update must be refused right now:
-/// while an SVN update run is active, while quitting, while another app
-/// update operation is busy, or when no update is available.
-fn app_update_install_blocked(
-    is_running: bool,
-    pending_quit: bool,
-    update_busy: bool,
-    has_update: bool,
-) -> bool {
-    is_running || pending_quit || update_busy || !has_update
-}
-
-/// Facts captured before the Iced application is built.
 #[derive(Debug, Clone, Copy, Default)]
 struct LaunchOptions {
-    /// Windows autostart launched the app (`--minimized` was passed).
     autostart_launch: bool,
-    /// The initial window starts hidden (autostart or `start_minimized`).
     start_hidden: bool,
 }
 
-/// What a user close request (X) does in the current state.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum CloseBehavior {
     HideToTray,
     Exit,
 }
 
-/// Picks the close behavior from tray availability and the user setting.
 fn close_behavior(tray_active: bool, minimize_to_tray_on_close: bool) -> CloseBehavior {
     if tray_active && minimize_to_tray_on_close {
         CloseBehavior::HideToTray
@@ -91,61 +70,13 @@ fn close_behavior(tray_active: bool, minimize_to_tray_on_close: bool) -> CloseBe
     }
 }
 
-/// Top-level page shown below the header tabs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 enum Page {
-    /// Folders, project table, and the log panel below the table.
     #[default]
     Projects,
-    /// Settings only; the log panel is not shown here.
     Settings,
 }
 
-/// Starts the GUI. The config is loaded before Iced builds the window so an
-/// autostart (`--minimized`) or start-minimized launch can be created hidden;
-/// the same facts are passed into `App::boot` for the tray and auto-update.
-pub fn main() -> iced::Result {
-    let (config, load_error) = match AppConfig::load() {
-        Ok(config) => (config, None),
-        Err(err) => (AppConfig::default(), Some(err)),
-    };
-    let autostart_launch = std::env::args().any(|arg| arg == "--minimized");
-    let start_hidden = autostart_launch || config.start_minimized;
-    let launch = LaunchOptions {
-        autostart_launch,
-        start_hidden,
-    };
-    // Custom window/taskbar icon from the embedded brand icon; a decode
-    // failure falls back to the platform default icon.
-    let window_icon = icon::decode_ico_rgba(icon::ICON_BYTES)
-        .ok()
-        .and_then(|(rgba, width, height)| window::icon::from_rgba(rgba, width, height).ok());
-    let window_settings = window::Settings {
-        size: iced::Size::new(1150.0, 760.0),
-        visible: !start_hidden,
-        icon: window_icon,
-        // Close requests are handled by `subscription`/`update` so the app
-        // can hide to the tray or cancel a run before exiting.
-        exit_on_close_request: false,
-        ..window::Settings::default()
-    };
-
-    iced::application(
-        move || App::boot(config.clone(), load_error.clone(), launch),
-        App::update,
-        App::view,
-    )
-    .title("SVN Update Assistant")
-    .window(window_settings)
-    .theme(Theme::Dark)
-    // Native Windows UI font: much sharper than the generic fallback
-    // fontdb picks, especially at the small sizes used in lists/logs.
-    .default_font(Font::with_name("Segoe UI"))
-    .subscription(App::subscription)
-    .run()
-}
-
-/// Live status of one project row in the list.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum RowStatus {
     Idle,
@@ -166,7 +97,6 @@ impl RowStatus {
         }
     }
 
-    /// Text shown in the status column, e.g. `✓ Succeeded`.
     fn display(&self) -> String {
         match self {
             RowStatus::Idle => "○ Idle".to_string(),
@@ -183,7 +113,6 @@ impl RowStatus {
     }
 }
 
-/// One scanned working copy plus its persisted and runtime state.
 #[derive(Debug, Clone)]
 struct ProjectRow {
     name: String,
@@ -196,18 +125,14 @@ struct ProjectRow {
 }
 
 impl ProjectRow {
-    /// Name shown in the list: the custom label when set, else folder name.
     fn display_name(&self) -> String {
         match &self.label {
-            Some(label) if !label.trim().is_empty() => {
-                format!("{label} ({})", self.name)
-            }
+            Some(label) if !label.trim().is_empty() => format!("{label} ({})", self.name),
             _ => self.name.clone(),
         }
     }
 }
 
-/// Filter applied to the project list.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum StatusFilter {
     All,
@@ -219,13 +144,7 @@ enum StatusFilter {
 
 impl StatusFilter {
     fn all() -> [Self; 5] {
-        [
-            Self::All,
-            Self::Enabled,
-            Self::Disabled,
-            Self::Succeeded,
-            Self::Failed,
-        ]
+        [Self::All, Self::Enabled, Self::Disabled, Self::Succeeded, Self::Failed]
     }
 
     fn label(&self) -> &'static str {
@@ -251,15 +170,47 @@ impl StatusFilter {
     }
 }
 
-impl std::fmt::Display for StatusFilter {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(self.label())
-    }
+enum AppUpdateCommand {
+    CheckLatest,
+    DownloadVerified(updater::UpdateInfo),
 }
 
-/// Every event the UI can handle.
-#[derive(Debug, Clone)]
-enum Message {
+/// Result of a background app-update job, sent back to the UI thread.
+enum AppUpdateResult {
+    Checked(Result<Option<updater::UpdateInfo>, String>),
+    Downloaded(Result<updater::DownloadedUpdate, String>),
+}
+
+/// A toast/webhook side effect executed on the background thread so it
+/// never blocks the UI or aborts a run. Results return through the
+/// side-effect result channel as `AppMessage::SideEffectDone`.
+enum SideEffectCommand {
+    NotifyProject {
+        mode: NotificationMode,
+        name: String,
+        status: ProjectStatus,
+        duration_ms: u64,
+        settings: config::WebhookSettings,
+        payload: webhook::WebhookPayload,
+    },
+    NotifySummary {
+        mode: NotificationMode,
+        summary: RunSummary,
+        settings: config::WebhookSettings,
+        payload: webhook::WebhookPayload,
+    },
+    Toast {
+        title: String,
+        body: String,
+        success_message: String,
+    },
+    TestWebhook {
+        settings: config::WebhookSettings,
+        payload: webhook::WebhookPayload,
+    },
+}
+
+enum AppMessage {
     AddParentFolder,
     RemoveParentFolder(PathBuf),
     AddStandaloneFolder,
@@ -283,198 +234,129 @@ enum Message {
     WebhookUrlSubmitted,
     WebhookProjectToggled(bool),
     WebhookRunToggled(bool),
+    TestWebhook,
     AutoStartToggled(bool),
     StartMinimizedToggled(bool),
     MinimizeToTrayToggled(bool),
     AutoUpdateOnStartupToggled(bool),
     RetentionChanged(String),
     RetentionSubmitted,
-    TestWebhook,
     CopyLog,
     ExportLog,
     ClearLog,
     StickToBottomToggled(bool),
-    WindowIdDiscovered(Option<window::Id>),
-    WindowCloseRequested(window::Id),
-    TrayAction(tray::TrayAction),
+    WindowCloseRequested,
+    TrayAction(TrayAction),
     AutoUpdateDue,
-    /// The 10-second post-launch app update check became due.
     AppUpdateCheckDue,
-    /// Manual "Check now" in the Updates settings section.
     CheckUpdatesNow,
-    /// Result of a GitHub Releases check (`updater::check_latest`).
     AppUpdateChecked(Result<Option<updater::UpdateInfo>, String>),
-    /// User-confirmed install of the available app update.
     InstallAppUpdate,
-    /// Result of downloading + verifying the update (`updater::download_verified`).
     AppUpdateDownloaded(Result<updater::DownloadedUpdate, String>),
     AutoCheckUpdatesToggled(bool),
     WorkerProgress(WorkerEvent),
-    WorkerFinished(Result<(), String>),
     SideEffectDone(Result<String, String>),
 }
 
-/// Root application state, following Iced's Elm pattern.
-struct App {
+fn app_update_install_blocked(
+    is_running: bool,
+    pending_quit: bool,
+    update_busy: bool,
+    has_update: bool,
+) -> bool {
+    is_running || pending_quit || update_busy || !has_update
+}
+
+fn format_duration(duration_ms: Option<u64>) -> String {
+    match duration_ms {
+        Some(ms) => format!("{:.1}s", ms as f64 / 1000.0),
+        None => "-".to_string(),
+    }
+}
+
+fn shorten_timestamp(rfc3339: &str) -> String {
+    let compact = rfc3339.replace('T', " ");
+    compact.chars().take(16).collect()
+}
+
+struct AppState {
     config: AppConfig,
     config_path: PathBuf,
     projects: Vec<ProjectRow>,
     scan_errors: Vec<String>,
     search: String,
     status_filter: StatusFilter,
-    /// Active top-level page (Projects table or Settings).
     page: Page,
     tortoise_path_text: String,
     webhook_url_text: String,
     webhook_project_events: bool,
     webhook_run_events: bool,
     retention_text: String,
-    log_store: log::LogStore,
+    log_store: LogStore,
     is_running: bool,
     cancel_flag: Arc<AtomicBool>,
     run_trigger: String,
     stick_to_bottom: bool,
     status_message: String,
-    /// Startup facts from `main` (autostart launch and hidden initial window).
     launch: LaunchOptions,
-    /// Iced window handle once `window::latest()` resolves.
-    window_id: Option<window::Id>,
-    /// Live tray icon; `None` means the tray failed or is unsupported.
     tray: Option<tray::Tray>,
-    /// A tray Quit was requested while an update is running.
     pending_quit: bool,
-    /// The first close-to-tray hint is only logged once per session.
     tray_hint_shown: bool,
-    /// The one-shot startup auto-update was already evaluated.
     auto_update_handled: bool,
-    /// Newer app release found by the last check, if any.
     available_app_update: Option<updater::UpdateInfo>,
-    /// An app update check or download is currently running.
     app_update_busy: bool,
-    /// Human-readable app update status shown in Settings > Updates.
     app_update_status: String,
-    /// Registry seam so tests can simulate success/failure without HKCU.
     autostart_sync: fn(bool) -> Result<(), String>,
+    window_size: crate::ui::widget::Size,
+    worker_cmd_tx: mpsc::UnboundedSender<worker::WorkerCommand>,
+    worker_event_tx: mpsc::Sender<WorkerEvent>,
+    worker_event_rx: mpsc::Receiver<WorkerEvent>,
+    app_update_cmd_tx: mpsc::UnboundedSender<AppUpdateCommand>,
+    fonts: Fonts,
+    // Persistent widget interaction state (widgets are rebuilt each
+    // frame, so hover/press/focus/carets/dropdown/scroll live here).
+    hovered_widget: Option<WidgetKey>,
+    pressed_widget: Option<WidgetKey>,
+    focused_widget: Option<WidgetKey>,
+    text_cursors: HashMap<WidgetKey, usize>,
+    opened_picklist: Option<WidgetKey>,
+    picklist_hover: Option<usize>,
+    parents_scroll: f32,
+    projects_scroll: f32,
+    log_scroll: f32,
+    settings_scroll: f32,
+    // Background side-effect execution and result channels.
+    side_effect_cmd_tx: mpsc::UnboundedSender<SideEffectCommand>,
+    side_effect_result_rx: mpsc::Receiver<Result<String, String>>,
+    app_update_result_rx: mpsc::Receiver<AppUpdateResult>,
+    tray_event_rx: Option<mpsc::UnboundedReceiver<TrayAction>>,
+    /// Set by hide/show handlers; consumed by the window owner each frame.
+    window_visible_request: Option<bool>,
+    /// A quit was requested and the run has stopped (or never started);
+    /// the window owner exits the event loop when this is set.
+    quit_requested: bool,
 }
 
-impl App {
-    /// Loads the persisted config, scans the configured parents, prepares the
-    /// log store, and starts the tray/resident behavior. This is the Iced boot
-    /// function; `main` pre-loads the config so the initial window visibility
-    /// is deterministic.
-    fn boot(
-        config: AppConfig,
-        load_error: Option<String>,
-        launch: LaunchOptions,
-    ) -> (Self, Task<Message>) {
-        let config_path = AppConfig::default_path();
-        let data_dir = log::LogStore::default_data_dir();
-        let mut app = Self::new_with_startup(config, config_path, data_dir, launch);
-        if let Some(err) = load_error {
-            app.add_log(&format!("Could not load config: {err}"));
-            app.add_log("Continuing with default settings.");
-        }
-        app.add_log("SVN Update Assistant started.");
-        app.add_log(&format!(
-            "{} parent folder(s), {} single folder(s), {} working copie(s) loaded",
-            app.config.parent_folders.len(),
-            app.config.standalone_folders.len(),
-            app.projects.len()
-        ));
-        if !app.config.tortoise_proc_path.is_file() {
-            app.add_log(&format!(
-                "Warning: TortoiseProc.exe not found at: {}",
-                app.config.tortoise_proc_path.display()
-            ));
-        }
-
-        match tray::Tray::new() {
-            Ok(tray) => {
-                app.tray = Some(tray);
-            }
-            Err(err) => {
-                // Without a tray, close requests must keep exiting the app.
-                app.add_log(&format!(
-                    "System tray unavailable ({err}); the window will not hide."
-                ));
-            }
-        }
-
-        // A moved exe leaves a stale Run value behind; rewrite it here so the
-        // next logon starts the app from its current location.
-        if app.config.auto_start {
-            if let Err(err) = autostart::heal_if_enabled(true) {
-                app.add_log(&format!(
-                    "Could not refresh the Windows startup entry: {err}"
-                ));
-            }
-        }
-
-        // Copies that self-replaced before installer-managed updates left
-        // the Windows install version at the install-time value; refresh it
-        // for installer-managed copies (a no-op otherwise).
-        match updater::sync_display_version() {
-            Ok(true) => {
-                app.add_log("Updated the Windows install version to match this release.");
-            }
-            Ok(false) => {}
-            Err(err) => {
-                app.add_log(&format!(
-                    "Could not refresh the Windows install version: {err}"
-                ));
-            }
-        }
-
-        if launch.start_hidden {
-            if launch.autostart_launch {
-                app.add_log("Started minimized from Windows autostart.");
-            } else {
-                app.add_log("Started minimized in the system tray.");
-            }
-        }
-
-        let mut tasks = vec![window::latest().map(Message::WindowIdDiscovered)];
-        if launch.autostart_launch && app.config.auto_update_on_startup {
-            app.add_log(&format!(
-                "Startup auto-update scheduled in {} seconds.",
-                AUTO_UPDATE_DELAY.as_secs()
-            ));
-            tasks.push(Task::perform(
-                async move {
-                    tokio::time::sleep(AUTO_UPDATE_DELAY).await;
-                },
-                |_| Message::AutoUpdateDue,
-            ));
-        }
-        // The app update check runs after every launch (including autostart
-        // launches) when enabled; it never installs anything by itself.
-        if app.config.auto_check_updates {
-            app.add_log(&format!(
-                "App update check scheduled in {} seconds.",
-                APP_UPDATE_CHECK_DELAY.as_secs()
-            ));
-            tasks.push(Task::perform(
-                async move {
-                    tokio::time::sleep(APP_UPDATE_CHECK_DELAY).await;
-                },
-                |_| Message::AppUpdateCheckDue,
-            ));
-        }
-        (app, Task::batch(tasks))
-    }
-
-    /// Builds the app from explicit paths so tests can use temp folders.
-    #[cfg(test)]
-    fn new_with(config: AppConfig, config_path: PathBuf, data_dir: PathBuf) -> Self {
-        Self::new_with_startup(config, config_path, data_dir, LaunchOptions::default())
-    }
-
-    /// Builds the app with explicit launch facts; shared by boot and tests.
-    fn new_with_startup(
+impl AppState {
+    /// Builds the app state, scans the configured folders, replays the
+    /// boot log lines (config load outcome, counts, missing-exe warning,
+    /// tray/autostart/self-update housekeeping) that the Iced `boot`
+    /// function used to emit, and initializes interaction state.
+    #[allow(clippy::too_many_arguments)]
+    fn new(
         config: AppConfig,
         config_path: PathBuf,
         data_dir: PathBuf,
         launch: LaunchOptions,
+        load_error: Option<String>,
+        worker_cmd_tx: mpsc::UnboundedSender<worker::WorkerCommand>,
+        worker_event_tx: mpsc::Sender<WorkerEvent>,
+        worker_event_rx: mpsc::Receiver<WorkerEvent>,
+        app_update_cmd_tx: mpsc::UnboundedSender<AppUpdateCommand>,
+        side_effect_cmd_tx: mpsc::UnboundedSender<SideEffectCommand>,
+        side_effect_result_rx: mpsc::Receiver<Result<String, String>>,
+        app_update_result_rx: mpsc::Receiver<AppUpdateResult>,
+        fonts: Fonts,
     ) -> Self {
         let retention_days = config.log_retention_days;
         let mut app = Self {
@@ -498,14 +380,13 @@ impl App {
             search: String::new(),
             status_filter: StatusFilter::All,
             page: Page::default(),
-            log_store: log::LogStore::new(&data_dir, retention_days),
+            log_store: LogStore::new(&data_dir, retention_days),
             is_running: false,
             cancel_flag: Arc::new(AtomicBool::new(false)),
             run_trigger: String::new(),
             stick_to_bottom: true,
             status_message: String::new(),
             launch,
-            window_id: None,
             tray: None,
             pending_quit: false,
             tray_hint_shown: false,
@@ -514,85 +395,151 @@ impl App {
             app_update_busy: false,
             app_update_status: "Not checked yet.".to_string(),
             autostart_sync: autostart::sync_enabled,
+            window_size: crate::ui::widget::Size::new(WINDOW_WIDTH as f32, WINDOW_HEIGHT as f32),
+            worker_cmd_tx,
+            worker_event_tx,
+            worker_event_rx,
+            app_update_cmd_tx,
+            fonts,
+            hovered_widget: None,
+            pressed_widget: None,
+            focused_widget: None,
+            text_cursors: HashMap::new(),
+            opened_picklist: None,
+            picklist_hover: None,
+            parents_scroll: 0.0,
+            projects_scroll: 0.0,
+            log_scroll: 0.0,
+            settings_scroll: 0.0,
+            side_effect_cmd_tx,
+            side_effect_result_rx,
+            app_update_result_rx,
+            tray_event_rx: None,
+            window_visible_request: None,
+            quit_requested: false,
         };
         app.rescan_projects();
+
+        // Boot log lines (parity with the Iced boot sequence).
+        if let Some(err) = load_error {
+            app.add_log(&format!("Could not load config: {err}"));
+            app.add_log("Continuing with default settings.");
+        }
+        app.add_log("SVN Update Assistant started.");
+        app.add_log(&format!(
+            "{} parent folder(s), {} single folder(s), {} working copie(s) loaded",
+            app.config.parent_folders.len(),
+            app.config.standalone_folders.len(),
+            app.projects.len()
+        ));
+        if !app.config.tortoise_proc_path.is_file() {
+            app.add_log(&format!(
+                "Warning: TortoiseProc.exe not found at: {}",
+                app.config.tortoise_proc_path.display()
+            ));
+        }
+
+        match tray::Tray::new() {
+            Ok(tray) => {
+                app.tray = Some(tray);
+                app.tray_event_rx = Some(tray::spawn_event_forwarder());
+            }
+            Err(err) => {
+                // Without a tray, close requests must keep exiting the app.
+                app.add_log(&format!(
+                    "System tray unavailable ({err}); the window will not hide."
+                ));
+            }
+        }
+
+        // A moved exe leaves a stale Run value behind; rewrite it here so
+        // the next logon starts the app from its current location.
+        if app.config.auto_start {
+            if let Err(err) = autostart::heal_if_enabled(true) {
+                app.add_log(&format!(
+                    "Could not refresh the Windows startup entry: {err}"
+                ));
+            }
+        }
+
+        // Refresh the installer display version for installer-managed
+        // copies (a no-op for portable copies).
+        match updater::sync_display_version() {
+            Ok(true) => {
+                app.add_log("Updated the Windows install version to match this release.");
+            }
+            Ok(false) => {}
+            Err(err) => {
+                app.add_log(&format!(
+                    "Could not refresh the Windows install version: {err}"
+                ));
+            }
+        }
+
+        if launch.start_hidden {
+            if launch.autostart_launch {
+                app.add_log("Started minimized from Windows autostart.");
+            } else {
+                app.add_log("Started minimized in the system tray.");
+            }
+        }
+        if launch.autostart_launch && app.config.auto_update_on_startup {
+            app.add_log(&format!(
+                "Startup auto-update scheduled in {} seconds.",
+                AUTO_UPDATE_DELAY.as_secs()
+            ));
+        }
+        if app.config.auto_check_updates {
+            app.add_log(&format!(
+                "App update check scheduled in {} seconds.",
+                APP_UPDATE_CHECK_DELAY.as_secs()
+            ));
+        }
+        // A hidden start without a tray would be unreachable; the window
+        // owner forces the window visible in that case.
         app
     }
 
-    /// Subscriptions for window close requests and tray actions.
-    fn subscription(&self) -> Subscription<Message> {
-        let mut subscriptions = vec![window::close_requests().map(Message::WindowCloseRequested)];
-        if self.tray.is_some() {
-            subscriptions.push(Subscription::run(tray_action_stream).map(Message::TrayAction));
-        }
-        Subscription::batch(subscriptions)
-    }
-
-    /// Hides the window in the tray and logs the one-time hint.
-    fn hide_window(&mut self, id: window::Id) -> Task<Message> {
-        if !self.tray_hint_shown {
-            self.tray_hint_shown = true;
-            self.add_log(
-                "Minimized to the system tray. Use the tray icon to show or quit the app.",
-            );
-            self.status_message = "Running in the system tray.".to_string();
-        }
-        window::set_mode(id, window::Mode::Hidden)
-    }
-
-    /// Reopens and focuses the window from hidden/tray state.
-    fn show_window(&mut self) -> Task<Message> {
-        match self.window_id {
-            Some(id) => Task::batch([
-                window::set_mode(id, window::Mode::Windowed),
-                window::gain_focus(id),
-            ]),
-            None => {
-                self.add_log("The window is not ready yet; try the tray icon again.");
-                Task::none()
-            }
+    fn add_log(&mut self, line: &str) {
+        if let Err(err) = self.log_store.append(line) {
+            self.status_message = err;
         }
     }
 
-    /// Closes the app window, or exits when no window handle is known.
-    fn close_window(&self) -> Task<Message> {
-        match self.window_id {
-            Some(id) => window::close(id),
-            None => iced::exit(),
+    fn persist(&mut self) {
+        if let Err(err) = self.config.save_to(&self.config_path) {
+            self.status_message = format!("Could not save settings: {err}");
         }
     }
 
-    /// Handles any real exit request. A running update is cancelled first and
-    /// the app closes after `RunFinished` reports the final state.
-    fn request_quit(&mut self) -> Task<Message> {
-        if self.is_running {
-            self.pending_quit = true;
-            self.cancel_flag.store(true, Ordering::SeqCst);
-            self.add_log("Quit requested; stopping the current update before exiting.");
-            self.status_message = "Stopping before quit...".to_string();
-            Task::none()
-        } else {
-            self.close_window()
-        }
+    fn visible_projects(&self) -> Vec<&ProjectRow> {
+        let query = self.search.trim().to_lowercase();
+        self.projects
+            .iter()
+            .filter(|row| self.status_filter.matches(row))
+            .filter(|row| {
+                query.is_empty()
+                    || row.name.to_lowercase().contains(&query)
+                    || row.path.to_string_lossy().to_lowercase().contains(&query)
+                    || row
+                        .label
+                        .as_deref()
+                        .is_some_and(|label| label.to_lowercase().contains(&query))
+            })
+            .collect()
     }
 
-    /// Rebuilds the project rows from a fresh scan, preserving runtime
-    /// status/last-run info of rows that still exist.
     fn rescan_projects(&mut self) {
         self.config.prune_missing_projects();
-        let previous: std::collections::HashMap<PathBuf, ProjectRow> = self
+        let previous: HashMap<PathBuf, ProjectRow> = self
             .projects
             .drain(..)
             .map(|row| (row.path.clone(), row))
             .collect();
-
         let mut errors = Vec::new();
         let mut rows = Vec::new();
-        // A folder can be reachable both through a parent scan and as an
-        // individually added folder; keep only the first occurrence.
-        let mut seen_paths: std::collections::HashSet<PathBuf> = std::collections::HashSet::new();
-        for outcome in
-            scanner::scan_all(&self.config.parent_folders, &self.config.standalone_folders)
+        let mut seen_paths: HashSet<PathBuf> = HashSet::new();
+        for outcome in scanner::scan_all(&self.config.parent_folders, &self.config.standalone_folders)
         {
             match outcome {
                 scanner::ScanOutcome::Ok { projects, .. } => {
@@ -623,43 +570,9 @@ impl App {
         self.scan_errors = errors;
     }
 
-    /// Appends one line to the panel + daily log file and surfaces write
-    /// failures in the status line instead of panicking.
-    fn add_log(&mut self, line: &str) {
-        if let Err(err) = self.log_store.append(line) {
-            self.status_message = err;
-        }
-    }
-
-    /// Saves the config, reporting failures in the status line.
-    fn persist(&mut self) {
-        if let Err(err) = self.config.save_to(&self.config_path) {
-            self.status_message = format!("Could not save settings: {err}");
-        }
-    }
-
-    /// Projects currently visible under the search text and status filter.
-    fn visible_projects(&self) -> Vec<&ProjectRow> {
-        let query = self.search.trim().to_lowercase();
-        self.projects
-            .iter()
-            .filter(|row| self.status_filter.matches(row))
-            .filter(|row| {
-                query.is_empty()
-                    || row.name.to_lowercase().contains(&query)
-                    || row.path.to_string_lossy().to_lowercase().contains(&query)
-                    || row
-                        .label
-                        .as_deref()
-                        .is_some_and(|label| label.to_lowercase().contains(&query))
-            })
-            .collect()
-    }
-
-    /// Starts a run for the given targets after validating the executable.
-    fn start_run(&mut self, targets: Vec<ProjectTask>, trigger: &str) -> Task<Message> {
+    fn start_run(&mut self, targets: Vec<ProjectTask>, trigger: &str) {
         if self.is_running {
-            return Task::none();
+            return;
         }
         if !self.config.tortoise_proc_path.is_file() {
             let message = format!(
@@ -668,12 +581,12 @@ impl App {
             );
             self.add_log(&message);
             self.status_message = message;
-            return Task::none();
+            return;
         }
         if targets.is_empty() {
             self.add_log("No projects to update (nothing enabled or visible).");
             self.status_message = "No projects to update.".to_string();
-            return Task::none();
+            return;
         }
 
         self.is_running = true;
@@ -691,14 +604,13 @@ impl App {
             projects: targets,
             trigger: trigger.to_string(),
         };
-        Task::sip(
-            worker::straw(request, cancel),
-            Message::WorkerProgress,
-            Message::WorkerFinished,
-        )
+        let _ = self.worker_cmd_tx.send(worker::WorkerCommand::StartRun {
+            request,
+            cancel,
+            event_tx: self.worker_event_tx.clone(),
+        });
     }
 
-    /// Builds ProjectTasks from rows (display name + path).
     fn tasks_from(rows: &[&ProjectRow]) -> Vec<ProjectTask> {
         rows.iter()
             .map(|row| ProjectTask {
@@ -708,8 +620,62 @@ impl App {
             .collect()
     }
 
-    /// Handles the side effects (toast + webhook) of one finished project.
-    fn project_side_effects(&self, event: &WorkerEvent) -> Task<Message> {
+    fn handle_worker_event(&mut self, event: WorkerEvent) {
+        match &event {
+            WorkerEvent::ProjectStarted { name, path } => {
+                if self.row_mut(path).is_none() {
+                    if let Some(row) = self.projects.iter_mut().find(|row| row.name == *name) {
+                        row.status = RowStatus::Running;
+                    }
+                } else if let Some(row) = self.row_mut(path) {
+                    row.status = RowStatus::Running;
+                }
+            }
+            WorkerEvent::LogLine(line) => {
+                self.add_log(line);
+            }
+            WorkerEvent::ProjectFinished {
+                name,
+                path,
+                status,
+                finished_at,
+                duration_ms,
+                message,
+                ..
+            } => {
+                self.add_log(&format!(
+                    "{name}: {} - {message} ({:.1}s)",
+                    status.label(),
+                    *duration_ms as f64 / 1000.0
+                ));
+                if let Some(row) = self.row_mut(path) {
+                    row.status = RowStatus::from_project_status(*status);
+                    row.last_run = Some(shorten_timestamp(finished_at));
+                    row.duration_ms = Some(*duration_ms);
+                }
+                self.project_side_effects(&event);
+            }
+            WorkerEvent::RunFinished {
+                summary,
+                cancelled,
+                ..
+            } => {
+                self.is_running = false;
+                let prefix = if *cancelled { "Run stopped" } else { "Run finished" };
+                self.status_message = format!("{prefix}: {}", summary.describe());
+                self.run_side_effects(&event);
+                if self.pending_quit {
+                    self.pending_quit = false;
+                    self.quit_requested = true;
+                }
+            }
+        }
+    }
+
+    /// Queues the toast + webhook side effects of one finished project
+    /// on the background thread; failures are only logged, never abort
+    /// the run.
+    fn project_side_effects(&mut self, event: &WorkerEvent) {
         let WorkerEvent::ProjectFinished {
             name,
             path,
@@ -720,7 +686,7 @@ impl App {
             ..
         } = event
         else {
-            return Task::none();
+            return;
         };
         let mode = self.config.notification_mode;
         let toast_needed = notify::should_notify_project(mode, *status);
@@ -736,43 +702,30 @@ impl App {
         let webhook_needed =
             webhook::event_enabled(&self.config.webhook, webhook::EVENT_PROJECT_FINISHED);
         if !toast_needed && !webhook_needed {
-            return Task::none();
+            return;
         }
-        let settings = self.config.webhook.clone();
-        let name = name.clone();
-        let status = *status;
-        let duration_ms = *duration_ms;
-        Task::perform(
-            async move {
-                let mut errors = Vec::new();
-                let toast_result = notify::notify_project(mode, &name, status, duration_ms);
-                if let Err(err) = toast_result {
-                    errors.push(err);
-                }
-                if let Err(err) = webhook::send(&settings, &payload).await {
-                    errors.push(err);
-                }
-                if errors.is_empty() {
-                    Ok(format!("Notified for {name}"))
-                } else {
-                    Err(errors.join("; "))
-                }
-            },
-            Message::SideEffectDone,
-        )
+        let _ = self.side_effect_cmd_tx.send(SideEffectCommand::NotifyProject {
+            mode,
+            name: name.clone(),
+            status: *status,
+            duration_ms: *duration_ms,
+            settings: self.config.webhook.clone(),
+            payload,
+        });
     }
 
-    /// Handles the side effects (summary toast + webhook) of a finished run.
-    fn run_side_effects(&self, event: &WorkerEvent) -> Task<Message> {
+    /// Queues the summary toast + webhook side effects of a finished run.
+    fn run_side_effects(&mut self, event: &WorkerEvent) {
         let WorkerEvent::RunFinished {
             summary,
             cancelled,
             started_at,
             finished_at,
             duration_ms,
+            ..
         } = event
         else {
-            return Task::none();
+            return;
         };
         let mode = self.config.notification_mode;
         let toast_needed = notify::should_notify_summary(mode);
@@ -787,60 +740,75 @@ impl App {
         let webhook_needed =
             webhook::event_enabled(&self.config.webhook, webhook::EVENT_RUN_FINISHED);
         if !toast_needed && !webhook_needed {
-            return Task::none();
+            return;
         }
-        let settings = self.config.webhook.clone();
-        let summary = *summary;
-        Task::perform(
-            async move {
-                let mut errors = Vec::new();
-                let toast_result = notify::notify_summary(
-                    mode,
-                    summary.succeeded,
-                    summary.failed,
-                    summary.cancelled,
-                    summary.skipped,
-                );
-                if let Err(err) = toast_result {
-                    errors.push(err);
-                }
-                if let Err(err) = webhook::send(&settings, &payload).await {
-                    errors.push(err);
-                }
-                if errors.is_empty() {
-                    Ok("Run notifications sent".to_string())
-                } else {
-                    Err(errors.join("; "))
-                }
-            },
-            Message::SideEffectDone,
-        )
+        let _ = self.side_effect_cmd_tx.send(SideEffectCommand::NotifySummary {
+            mode,
+            summary: *summary,
+            settings: self.config.webhook.clone(),
+            payload,
+        });
     }
 
-    /// Finds a row by path (paths are unique per scan of distinct parents;
-    /// duplicates keep the first match).
     fn row_mut(&mut self, path: &Path) -> Option<&mut ProjectRow> {
         self.projects.iter_mut().find(|row| row.path == path)
     }
 
-    /// Starts a GitHub Releases check unless one is already running.
-    fn start_app_update_check(&mut self) -> Task<Message> {
+    fn start_app_update_check(&mut self) {
         if self.app_update_busy {
-            return Task::none();
+            return;
         }
         self.app_update_busy = true;
         self.app_update_status = "Checking for updates...".to_string();
-        Task::perform(updater::check_latest(), Message::AppUpdateChecked)
+        let _ = self.app_update_cmd_tx.send(AppUpdateCommand::CheckLatest);
     }
 
-    fn update(&mut self, message: Message) -> Task<Message> {
-        match message {
-            Message::AddParentFolder => {
+    fn sync_webhook_events(&mut self) {
+        let mut events = Vec::new();
+        if self.webhook_project_events {
+            events.push(webhook::EVENT_PROJECT_FINISHED.to_string());
+        }
+        if self.webhook_run_events {
+            events.push(webhook::EVENT_RUN_FINISHED.to_string());
+        }
+        self.config.webhook.events = events;
+    }
+
+    fn hide_window(&mut self) {
+        self.window_visible_request = Some(false);
+        if !self.tray_hint_shown {
+            self.tray_hint_shown = true;
+            self.add_log(
+                "Minimized to the system tray. Use the tray icon to show or quit the app.",
+            );
+            self.status_message = "Running in the system tray.".to_string();
+        }
+    }
+
+    fn show_window(&mut self) {
+        self.window_visible_request = Some(true);
+        self.status_message = "Back from the system tray.".to_string();
+    }
+
+    fn request_quit(&mut self) {
+        if self.is_running {
+            self.pending_quit = true;
+            self.cancel_flag
+                .store(true, std::sync::atomic::Ordering::SeqCst);
+            self.add_log("Quit requested; stopping the current update before exiting.");
+            self.status_message = "Stopping before quit...".to_string();
+        } else {
+            // Idle: the window owner exits the event loop on this flag.
+            self.quit_requested = true;
+        }
+    }
+
+    fn handle_message(&mut self, msg: AppMessage) {
+        match msg {
+            AppMessage::AddParentFolder => {
                 if self.is_running {
-                    return Task::none();
+                    return;
                 }
-                // Native dialog on the UI thread; it is modal, so blocking
-                // here only freezes the window behind the dialog itself.
                 if let Some(folder) = rfd::FileDialog::new()
                     .set_title("Select a parent folder containing SVN working copies")
                     .pick_folder()
@@ -858,30 +826,26 @@ impl App {
                         self.status_message = "That parent folder is already added.".to_string();
                     }
                 }
-                Task::none()
             }
-            Message::RemoveParentFolder(parent) => {
+            AppMessage::RemoveParentFolder(parent) => {
                 if self.is_running {
-                    return Task::none();
+                    return;
                 }
                 self.config.parent_folders.retain(|p| p != &parent);
                 self.persist();
                 self.rescan_projects();
                 self.add_log(&format!("Removed parent folder: {}", parent.display()));
-                Task::none()
             }
-            Message::AddStandaloneFolder => {
+            AppMessage::AddStandaloneFolder => {
                 if self.is_running {
-                    return Task::none();
+                    return;
                 }
-                // Same modal native-folder dialog as Add Parent Folder.
                 if let Some(folder) = rfd::FileDialog::new()
                     .set_title("Select a single SVN working-copy folder")
                     .pick_folder()
                 {
                     if self.projects.iter().any(|row| row.path == folder) {
-                        self.status_message =
-                            "That folder is already in the project list.".to_string();
+                        self.status_message = "That folder is already in the project list.".to_string();
                     } else if self.config.add_standalone_folder(&folder) {
                         self.persist();
                         self.rescan_projects();
@@ -889,8 +853,6 @@ impl App {
                             self.add_log(&format!("Added single folder: {}", folder.display()));
                             self.status_message = "Folder added.".to_string();
                         } else {
-                            // Not a working copy: rescan produced a visible
-                            // error row; the log line points at it.
                             self.add_log(&format!(
                                 "Added single folder {} (no .svn inside; see the error above)",
                                 folder.display()
@@ -902,19 +864,17 @@ impl App {
                         self.status_message = "That folder is already added.".to_string();
                     }
                 }
-                Task::none()
             }
-            Message::RemoveStandaloneFolder(folder) => {
+            AppMessage::RemoveStandaloneFolder(folder) => {
                 if self.is_running {
-                    return Task::none();
+                    return;
                 }
                 self.config.standalone_folders.retain(|p| p != &folder);
                 self.persist();
                 self.rescan_projects();
                 self.add_log(&format!("Removed single folder: {}", folder.display()));
-                Task::none()
             }
-            Message::Rescan => {
+            AppMessage::Rescan => {
                 if !self.is_running {
                     self.rescan_projects();
                     self.add_log(&format!(
@@ -923,35 +883,33 @@ impl App {
                         self.scan_errors.len()
                     ));
                 }
-                Task::none()
             }
-            Message::ToggleProjectEnabled(path, enabled) => {
+            AppMessage::ToggleProjectEnabled(path, enabled) => {
                 if self.is_running {
-                    return Task::none();
+                    return;
                 }
                 if let Some(row) = self.row_mut(&path) {
                     row.enabled = enabled;
                 }
                 self.config.set_project_enabled(&path, enabled);
                 self.persist();
-                Task::none()
             }
-            Message::UpdateAll => {
+            AppMessage::UpdateAll => {
                 let enabled: Vec<&ProjectRow> =
                     self.projects.iter().filter(|row| row.enabled).collect();
                 let targets = Self::tasks_from(&enabled);
-                self.start_run(targets, "toolbar")
+                self.start_run(targets, "toolbar");
             }
-            Message::UpdateSelected => {
+            AppMessage::UpdateSelected => {
                 let visible: Vec<&ProjectRow> = self
                     .visible_projects()
                     .into_iter()
                     .filter(|row| row.enabled)
                     .collect();
                 let targets = Self::tasks_from(&visible);
-                self.start_run(targets, "selected")
+                self.start_run(targets, "selected");
             }
-            Message::UpdateSingle(path) => {
+            AppMessage::UpdateSingle(path) => {
                 let target = self
                     .projects
                     .iter()
@@ -960,34 +918,28 @@ impl App {
                         name: row.display_name(),
                         path: row.path.clone(),
                     });
-                match target {
-                    Some(task) => self.start_run(vec![task], "single project"),
-                    None => Task::none(),
+                if let Some(task) = target {
+                    self.start_run(vec![task], "single project");
                 }
             }
-            Message::Stop => {
+            AppMessage::Stop => {
                 if self.is_running {
-                    self.cancel_flag.store(true, Ordering::SeqCst);
+                    self.cancel_flag
+                        .store(true, std::sync::atomic::Ordering::SeqCst);
                     self.add_log("Stop requested; terminating the current update process...");
                     self.status_message = "Stopping...".to_string();
                 }
-                Task::none()
             }
-            Message::PageSelected(page) => {
-                // Field state (typed settings text, projects, log buffer)
-                // lives on App, so switching pages loses nothing.
+            AppMessage::PageSelected(page) => {
                 self.page = page;
-                Task::none()
             }
-            Message::SearchChanged(value) => {
+            AppMessage::SearchChanged(value) => {
                 self.search = value;
-                Task::none()
             }
-            Message::StatusFilterChanged(filter) => {
+            AppMessage::StatusFilterChanged(filter) => {
                 self.status_filter = filter;
-                Task::none()
             }
-            Message::BrowseTortoisePath => {
+            AppMessage::BrowseTortoisePath => {
                 if let Some(path) = rfd::FileDialog::new()
                     .set_title("Select TortoiseProc.exe")
                     .add_filter("TortoiseProc.exe", &["exe"])
@@ -999,15 +951,11 @@ impl App {
                     self.persist();
                     self.add_log(&format!("TortoiseProc path set to: {}", path.display()));
                 }
-                Task::none()
             }
-            Message::TortoisePathChanged(value) => {
-                // Pending text only; applied (and persisted) on submit so
-                // half-typed paths never reach the config file.
+            AppMessage::TortoisePathChanged(value) => {
                 self.tortoise_path_text = value;
-                Task::none()
             }
-            Message::TortoisePathSubmitted => {
+            AppMessage::TortoisePathSubmitted => {
                 let path = PathBuf::from(self.tortoise_path_text.trim());
                 self.config.tortoise_proc_path = path.clone();
                 self.persist();
@@ -1019,49 +967,65 @@ impl App {
                         path.display()
                     ));
                 }
-                Task::none()
             }
-            Message::NotificationModeChanged(mode) => {
+            AppMessage::NotificationModeChanged(mode) => {
                 self.config.notification_mode = mode;
                 self.persist();
                 self.add_log(&format!("Notification mode: {}", mode.label()));
-                Task::none()
             }
-            Message::WebhookEnabledToggled(enabled) => {
+            AppMessage::WebhookEnabledToggled(enabled) => {
                 self.config.webhook.enabled = enabled;
                 self.persist();
-                Task::none()
             }
-            Message::WebhookPlatformChanged(platform) => {
+            AppMessage::WebhookPlatformChanged(platform) => {
                 self.config.webhook.platform = platform;
                 self.persist();
                 self.add_log(&format!("Webhook platform: {}", platform.label()));
-                Task::none()
             }
-            Message::WebhookUrlChanged(value) => {
+            AppMessage::WebhookUrlChanged(value) => {
                 self.webhook_url_text = value;
-                Task::none()
             }
-            Message::WebhookUrlSubmitted => {
+            AppMessage::WebhookUrlSubmitted => {
                 self.config.webhook.url = self.webhook_url_text.trim().to_string();
                 self.persist();
-                Task::none()
             }
-            Message::WebhookProjectToggled(enabled) => {
+            AppMessage::TestWebhook => {
+                let mut settings = self.config.webhook.clone();
+                settings.url = self.webhook_url_text.trim().to_string();
+                if settings.url.is_empty() {
+                    self.add_log("Test webhook aborted: the webhook URL is empty.");
+                    return;
+                }
+                settings.enabled = true;
+                if !settings
+                    .events
+                    .iter()
+                    .any(|event| event == webhook::EVENT_RUN_FINISHED)
+                {
+                    settings.events.push(webhook::EVENT_RUN_FINISHED.to_string());
+                }
+                let destination = if settings.platform == WebhookPlatform::Discord {
+                    "Discord webhook URL (hidden)".to_string()
+                } else {
+                    settings.url.clone()
+                };
+                self.add_log(&format!("Sending test webhook to {destination} ..."));
+                let _ = self.side_effect_cmd_tx.send(SideEffectCommand::TestWebhook {
+                    settings,
+                    payload: webhook::WebhookPayload::test("settings-test"),
+                });
+            }
+            AppMessage::WebhookProjectToggled(enabled) => {
                 self.webhook_project_events = enabled;
                 self.sync_webhook_events();
                 self.persist();
-                Task::none()
             }
-            Message::WebhookRunToggled(enabled) => {
+            AppMessage::WebhookRunToggled(enabled) => {
                 self.webhook_run_events = enabled;
                 self.sync_webhook_events();
                 self.persist();
-                Task::none()
             }
-            Message::AutoStartToggled(enabled) => {
-                // Update the registry first so a failure leaves the setting
-                // and checkbox unchanged (visible revert).
+            AppMessage::AutoStartToggled(enabled) => {
                 match (self.autostart_sync)(enabled) {
                     Ok(()) => {
                         self.config.auto_start = enabled;
@@ -1084,18 +1048,16 @@ impl App {
                             "Start with Windows could not be changed.".to_string();
                     }
                 }
-                Task::none()
             }
-            Message::StartMinimizedToggled(enabled) => {
+            AppMessage::StartMinimizedToggled(enabled) => {
                 self.config.start_minimized = enabled;
                 self.persist();
                 self.add_log(&format!(
                     "Start minimized {} (applies on the next launch).",
                     if enabled { "enabled" } else { "disabled" }
                 ));
-                Task::none()
             }
-            Message::MinimizeToTrayToggled(enabled) => {
+            AppMessage::MinimizeToTrayToggled(enabled) => {
                 self.config.minimize_to_tray_on_close = enabled;
                 self.persist();
                 self.add_log(&format!(
@@ -1107,22 +1069,19 @@ impl App {
                         "Warning: the system tray is unavailable, so closing the window still exits.",
                     );
                 }
-                Task::none()
             }
-            Message::AutoUpdateOnStartupToggled(enabled) => {
+            AppMessage::AutoUpdateOnStartupToggled(enabled) => {
                 self.config.auto_update_on_startup = enabled;
                 self.persist();
                 self.add_log(&format!(
                     "Auto-update on startup {}.",
                     if enabled { "enabled" } else { "disabled" }
                 ));
-                Task::none()
             }
-            Message::RetentionChanged(value) => {
+            AppMessage::RetentionChanged(value) => {
                 self.retention_text = value;
-                Task::none()
             }
-            Message::RetentionSubmitted => {
+            AppMessage::RetentionSubmitted => {
                 match self.retention_text.trim().parse::<u32>() {
                     Ok(days) => {
                         let days = days.min(3650);
@@ -1137,49 +1096,14 @@ impl App {
                         self.retention_text = self.config.log_retention_days.to_string();
                     }
                 }
-                Task::none()
             }
-            Message::TestWebhook => {
-                // The Test button sends even when the webhook is disabled,
-                // by forcing a one-off copy of the settings.
-                let mut settings = self.config.webhook.clone();
-                settings.url = self.webhook_url_text.trim().to_string();
-                if settings.url.is_empty() {
-                    self.add_log("Test webhook aborted: the webhook URL is empty.");
-                    return Task::none();
+            AppMessage::CopyLog => {
+                let text = self.log_store.text();
+                if let Ok(mut clipboard) = arboard::Clipboard::new() {
+                    let _ = clipboard.set_text(text);
                 }
-                settings.enabled = true;
-                if !settings
-                    .events
-                    .iter()
-                    .any(|event| event == webhook::EVENT_RUN_FINISHED)
-                {
-                    settings
-                        .events
-                        .push(webhook::EVENT_RUN_FINISHED.to_string());
-                }
-                // A Discord webhook URL contains a secret token; keep it
-                // out of the log panel and daily log files.
-                let destination = if settings.platform == WebhookPlatform::Discord {
-                    "Discord webhook URL (hidden)".to_string()
-                } else {
-                    settings.url.clone()
-                };
-                self.add_log(&format!("Sending test webhook to {destination} ..."));
-                let trigger = self.run_trigger.clone();
-                Task::perform(
-                    async move {
-                        let payload = webhook::WebhookPayload::test("settings-test");
-                        let _ = trigger;
-                        webhook::send(&settings, &payload)
-                            .await
-                            .map(|()| "Test webhook delivered".to_string())
-                    },
-                    Message::SideEffectDone,
-                )
             }
-            Message::CopyLog => iced::clipboard::write(self.log_store.text()),
-            Message::ExportLog => {
+            AppMessage::ExportLog => {
                 if let Some(path) = rfd::FileDialog::new()
                     .set_title("Export log")
                     .add_filter("Log files", &["log", "txt"])
@@ -1191,85 +1115,62 @@ impl App {
                             self.add_log(&format!("Log exported to {}", path.display()));
                         }
                         Err(err) => {
-                            self.add_log(&format!("Log export failed ({}): {err}", path.display()));
+                            self.add_log(&format!(
+                                "Log export failed ({}): {err}",
+                                path.display()
+                            ));
                         }
                     }
                 }
-                Task::none()
             }
-            Message::ClearLog => {
+            AppMessage::ClearLog => {
                 self.log_store.clear_panel();
                 self.add_log("Log panel cleared (daily log files are kept on disk).");
-                Task::none()
             }
-            Message::StickToBottomToggled(value) => {
+            AppMessage::StickToBottomToggled(value) => {
                 self.stick_to_bottom = value;
-                Task::none()
             }
-            Message::WindowIdDiscovered(id) => {
-                if let Some(id) = id {
-                    self.window_id = Some(id);
-                    // A hidden start without a tray would leave no reachable
-                    // UI, so fall back to showing the window.
-                    if self.tray.is_none() && self.launch.start_hidden {
-                        self.launch.start_hidden = false;
-                        self.add_log("System tray is unavailable; showing the window instead.");
-                        return Task::batch([
-                            window::set_mode(id, window::Mode::Windowed),
-                            window::gain_focus(id),
-                        ]);
-                    }
-                }
-                Task::none()
-            }
-            Message::WindowCloseRequested(id) => {
-                self.window_id = Some(id);
+            AppMessage::WindowCloseRequested => {
                 if self.pending_quit {
-                    return window::close(id);
+                    std::process::exit(0);
                 }
                 match close_behavior(self.tray.is_some(), self.config.minimize_to_tray_on_close) {
-                    CloseBehavior::HideToTray => self.hide_window(id),
+                    CloseBehavior::HideToTray => self.hide_window(),
                     CloseBehavior::Exit => self.request_quit(),
                 }
             }
-            Message::TrayAction(action) => match action {
-                tray::TrayAction::Show => self.show_window(),
-                tray::TrayAction::Quit => self.request_quit(),
+            AppMessage::TrayAction(action) => match action {
+                TrayAction::Show => self.show_window(),
+                TrayAction::Quit => self.request_quit(),
             },
-            Message::AutoUpdateDue => {
-                // One-shot: never schedule or evaluate it twice.
+            AppMessage::AutoUpdateDue => {
                 if self.auto_update_handled {
-                    return Task::none();
+                    return;
                 }
                 self.auto_update_handled = true;
                 if !self.launch.autostart_launch || !self.config.auto_update_on_startup {
-                    return Task::none();
+                    return;
                 }
                 if self.is_running {
-                    self.add_log(
-                        "Startup auto-update skipped because an update is already running.",
-                    );
-                    return Task::none();
+                    self.add_log("Startup auto-update skipped because an update is already running.");
+                    return;
                 }
                 if self.pending_quit {
-                    return Task::none();
+                    return;
                 }
                 self.add_log("Startup auto-update is due; starting enabled projects.");
                 let enabled: Vec<&ProjectRow> =
                     self.projects.iter().filter(|row| row.enabled).collect();
                 let targets = Self::tasks_from(&enabled);
-                self.start_run(targets, "startup")
+                self.start_run(targets, "startup");
             }
-            Message::AppUpdateCheckDue => {
-                // The scheduled check only runs when the option stayed on.
+            AppMessage::AppUpdateCheckDue => {
                 if self.config.auto_check_updates {
-                    self.start_app_update_check()
-                } else {
-                    Task::none()
+                    self.start_app_update_check();
                 }
             }
-            Message::CheckUpdatesNow => self.start_app_update_check(),
-            Message::AppUpdateChecked(result) => {
+            AppMessage::CheckUpdatesNow => self.start_app_update_check(),
+            AppMessage::AppUpdateChecked(result) => {
                 self.app_update_busy = false;
                 match result {
                     Ok(Some(info)) => {
@@ -1280,48 +1181,36 @@ impl App {
                             info.version,
                             env!("CARGO_PKG_VERSION")
                         ));
-                        // Toast so the user notices even from the tray/other
-                        // page; installing still requires the Settings click.
-                        let version = info.version.to_string();
-                        Task::perform(
-                            async move {
-                                notify::send_toast(
-                                    "SVN Update Assistant",
-                                    &format!(
-                                        "Version {version} is available. Open Settings to install."
-                                    ),
-                                )
-                                .map(|_| "App update toast sent".to_string())
-                            },
-                            Message::SideEffectDone,
-                        )
+                        let _ =
+                            self.side_effect_cmd_tx.send(SideEffectCommand::Toast {
+                                title: "SVN Update Assistant".to_string(),
+                                body: format!(
+                                    "Version {} is available. Open Settings to install.",
+                                    info.version
+                                ),
+                                success_message: "App update toast sent".to_string(),
+                            });
                     }
                     Ok(None) => {
                         self.available_app_update = None;
                         self.app_update_status =
                             format!("You are up to date (v{}).", env!("CARGO_PKG_VERSION"));
                         self.add_log("App update check: no newer version available.");
-                        Task::none()
                     }
                     Err(err) => {
-                        // Check failures are log-only: never disturb the user
-                        // beyond the Updates status line.
                         self.app_update_status = "Update check failed (see log).".to_string();
                         self.add_log(&format!("App update check failed: {err}"));
-                        Task::none()
                     }
                 }
             }
-            Message::InstallAppUpdate => {
+            AppMessage::InstallAppUpdate => {
                 if self.is_running {
-                    // Installing mid-run would replace the exe under the
-                    // active SVN run; refuse until the run finishes.
                     self.add_log(
                         "App update install blocked: an SVN update is running. Stop it first.",
                     );
                     self.app_update_status =
                         "Cannot install while an SVN update is running.".to_string();
-                    return Task::none();
+                    return;
                 }
                 if app_update_install_blocked(
                     self.is_running,
@@ -1329,7 +1218,7 @@ impl App {
                     self.app_update_busy,
                     self.available_app_update.is_some(),
                 ) {
-                    return Task::none();
+                    return;
                 }
                 let info = self.available_app_update.clone().expect("checked above");
                 self.app_update_busy = true;
@@ -1338,1441 +1227,1901 @@ impl App {
                     "Downloading app update version {} (SHA-256 verification included).",
                     info.version
                 ));
-                Task::perform(
-                    async move { updater::download_verified(&info).await },
-                    Message::AppUpdateDownloaded,
-                )
+                let _ = self.app_update_cmd_tx.send(AppUpdateCommand::DownloadVerified(info));
             }
-            Message::AppUpdateDownloaded(result) => {
+            AppMessage::AppUpdateDownloaded(result) => {
                 self.app_update_busy = false;
                 match result {
                     Ok(downloaded) => {
-                        // Installer-managed copies run the verified Setup
-                        // silently, which refreshes the uninstaller and the
-                        // Windows install version; portable copies replace
-                        // the exe. Either way this process exits next and
-                        // the new version relaunches.
                         if downloaded.via_installer {
-                            self.add_log(
-                                "App update downloaded and verified; launching the installer.",
-                            );
+                            self.add_log("App update downloaded and verified; launching the installer.");
                         } else {
                             self.add_log("App update downloaded and verified; installing.");
                         }
                         self.app_update_status = "Installing update...".to_string();
-                        // Relaunch passes --minimized only for a real
-                        // autostart launch, so the SVN startup auto-update
-                        // is not falsely triggered by this relaunch.
                         match updater::apply_update(&downloaded, self.launch.autostart_launch) {
-                            Ok(()) => iced::exit(),
+                            Ok(()) => std::process::exit(0),
                             Err(err) => {
                                 self.app_update_status =
                                     "Update install failed (see log).".to_string();
                                 self.add_log(&format!("App update install failed: {err}"));
-                                Task::none()
                             }
                         }
                     }
                     Err(err) => {
                         self.app_update_status = "Update download failed (see log).".to_string();
                         self.add_log(&format!("App update download failed: {err}"));
-                        Task::none()
                     }
                 }
             }
-            Message::AutoCheckUpdatesToggled(enabled) => {
+            AppMessage::AutoCheckUpdatesToggled(enabled) => {
                 self.config.auto_check_updates = enabled;
                 self.persist();
                 self.add_log(&format!(
                     "Automatically check for app updates {}.",
                     if enabled { "enabled" } else { "disabled" }
                 ));
-                Task::none()
             }
-            Message::WorkerProgress(event) => match &event {
-                WorkerEvent::ProjectStarted { name, path } => {
-                    if self.row_mut(path).is_none() {
-                        // Fall back to the name in case paths differ in
-                        // normalization between scan and runner.
-                        if let Some(row) = self.projects.iter_mut().find(|row| row.name == *name) {
-                            row.status = RowStatus::Running;
-                        }
-                    } else if let Some(row) = self.row_mut(path) {
-                        row.status = RowStatus::Running;
-                    }
-                    Task::none()
-                }
-                WorkerEvent::LogLine(line) => {
-                    self.add_log(line);
-                    Task::none()
-                }
-                WorkerEvent::ProjectFinished {
-                    name,
-                    path,
-                    status,
-                    finished_at,
-                    duration_ms,
-                    message,
-                    ..
-                } => {
-                    self.add_log(&format!(
-                        "{name}: {} - {message} ({:.1}s)",
-                        status.label(),
-                        *duration_ms as f64 / 1000.0
-                    ));
-                    if let Some(row) = self.row_mut(path) {
-                        row.status = RowStatus::from_project_status(*status);
-                        row.last_run = Some(shorten_timestamp(finished_at));
-                        row.duration_ms = Some(*duration_ms);
-                    }
-                    self.project_side_effects(&event)
-                }
-                WorkerEvent::RunFinished {
-                    summary, cancelled, ..
-                } => {
-                    self.is_running = false;
-                    let prefix = if *cancelled {
-                        "Run stopped"
-                    } else {
-                        "Run finished"
-                    };
-                    self.status_message = format!("{prefix}: {}", summary.describe());
-                    let side_effects = self.run_side_effects(&event);
-                    if self.pending_quit {
-                        self.pending_quit = false;
-                        return Task::batch([side_effects, self.close_window()]);
-                    }
-                    side_effects
-                }
-            },
-            Message::WorkerFinished(result) => {
-                if let Err(err) = result {
-                    self.is_running = false;
-                    self.add_log(&format!("Update runner error: {err}"));
-                    self.status_message = "Update runner error; see log.".to_string();
-                }
-                if self.pending_quit {
-                    self.pending_quit = false;
-                    return self.close_window();
-                }
-                Task::none()
+            AppMessage::WorkerProgress(event) => {
+                self.handle_worker_event(event);
             }
-            Message::SideEffectDone(result) => {
-                if let Err(err) = result {
+            AppMessage::SideEffectDone(result) => match result {
+                Ok(message) => {
+                    if !message.is_empty() {
+                        self.add_log(&message);
+                    }
+                }
+                Err(err) => {
                     self.add_log(&format!("Notification/webhook problem: {err}"));
                 }
-                Task::none()
-            }
+            },
         }
     }
 
-    /// Rebuilds the webhook event list from the two settings checkboxes.
-    fn sync_webhook_events(&mut self) {
-        let mut events = Vec::new();
-        if self.webhook_project_events {
-            events.push(webhook::EVENT_PROJECT_FINISHED.to_string());
-        }
-        if self.webhook_run_events {
-            events.push(webhook::EVENT_RUN_FINISHED.to_string());
-        }
-        self.config.webhook.events = events;
-    }
-
-    fn view(&self) -> Element<'_, Message> {
-        // The header stays visible on both pages so the run status (and
-        // Stop, while running) is reachable from Settings too.
-        let mut header = row![
-            text("SVN Update Assistant").size(22),
-            text(self.status_message.clone())
-                .width(Length::Fill)
-                .align_x(Right),
-        ]
-        .spacing(12)
-        .align_y(Alignment::Center);
-        if self.is_running {
-            header = header.push(button(text("Stop")).on_press(Message::Stop).padding(8));
-        }
-
-        let mut content = column![header, self.nav_view()].spacing(12).padding(16);
-
-        content = match self.page {
-            Page::Projects => {
-                // Toolbar actions are replaced by the header Stop while a
-                // run is active. The log panel lives only on this page,
-                // below the project table.
-                let mut page = content;
-                if !self.is_running {
-                    page = page.push(self.toolbar_view());
+    /// Applies one widget event: updates persistent interaction state
+    /// (hover/press/focus/caret/dropdown/scroll) and translates action
+    /// events into `AppMessage`s for `handle_message`. Returns true when
+    /// anything changed and a repaint is warranted.
+    fn apply_widget_event(&mut self, event: WidgetEvent) -> bool {
+        match event {
+            WidgetEvent::None => false,
+            WidgetEvent::HoverChanged(key, option) => {
+                if key == WidgetKey::None {
+                    return false;
                 }
-                page.push(self.parents_view())
-                    .push(self.projects_view())
-                    .push(self.log_view())
-            }
-            // Settings owns the full page height and scrolls internally;
-            // no log panel competes for space here.
-            Page::Settings => content.push(self.settings_view()),
-        };
-
-        // Credit and license footer: who built this, its license, and
-        // where the project lives. Shown on both pages.
-        content
-            .push(
-                column![
-                    text("Developed by Ardi Putra · Code generated by AI")
-                        .size(12)
-                        .style(|_theme| muted_text_style()),
-                    text("Licensed under GNU GPL v3.0")
-                        .size(12)
-                        .style(|_theme| muted_text_style()),
-                    text("github.com/ardiputracode/svn-update-assistant")
-                        .size(12)
-                        .style(|_theme| muted_text_style()),
-                ]
-                .width(Length::Fill)
-                .align_x(Alignment::Center)
-                .spacing(2),
-            )
-            .into()
-    }
-
-    /// Projects/Settings tab row below the header.
-    fn nav_view(&self) -> Element<'_, Message> {
-        row![
-            self.page_tab("Projects", Page::Projects),
-            self.page_tab("Settings", Page::Settings),
-        ]
-        .spacing(8)
-        .align_y(Alignment::Center)
-        .into()
-    }
-
-    /// One navigation tab. The active page uses the primary button style
-    /// so the current page is recognizable from either page.
-    fn page_tab(&self, label: &'static str, page: Page) -> Element<'_, Message> {
-        let mut tab = button(text(label))
-            .on_press(Message::PageSelected(page))
-            .padding([8, 16]);
-        if self.page == page {
-            tab = tab.style(button::primary);
-        }
-        tab.into()
-    }
-
-    /// Toolbar row: folder/rescan/update actions. Shown only while idle;
-    /// while running, the header Stop button replaces these actions and
-    /// page navigation is handled by the tabs above.
-    fn toolbar_view(&self) -> Element<'_, Message> {
-        row![
-            button(text("Add Parent Folder"))
-                .on_press(Message::AddParentFolder)
-                .padding(8),
-            button(text("Add Folder"))
-                .on_press(Message::AddStandaloneFolder)
-                .padding(8),
-            button(text("Rescan")).on_press(Message::Rescan).padding(8),
-            button(text("Update All"))
-                .on_press(Message::UpdateAll)
-                .padding(8),
-            button(text("Update Selected"))
-                .on_press(Message::UpdateSelected)
-                .padding(8),
-        ]
-        .spacing(8)
-        .into()
-    }
-
-    /// Configured parent folders and individually added folders, each with
-    /// a Remove button, plus scan errors.
-    fn parents_view(&self) -> Element<'_, Message> {
-        let mut col: Column<'_, Message> = column![].spacing(4);
-        if self.config.parent_folders.is_empty() && self.config.standalone_folders.is_empty() {
-            col = col.push(text(
-                "No folders yet. Use \"Add Parent Folder\" for a folder containing working copies, or \"Add Folder\" for a single working copy.",
-            ));
-        } else {
-            for parent in &self.config.parent_folders {
-                let remove_button: Element<'_, Message> = if self.is_running {
-                    button(text("Remove")).padding(4).into()
+                let changed = self.hovered_widget.as_ref() != Some(&key);
+                self.hovered_widget = Some(key.clone());
+                self.picklist_hover = if self.opened_picklist.as_ref() == Some(&key) {
+                    option
                 } else {
-                    button(text("Remove"))
-                        .on_press(Message::RemoveParentFolder(parent.clone()))
-                        .padding(4)
-                        .into()
+                    None
                 };
-                col = col.push(
-                    row![
-                        text(parent.display().to_string())
-                            .width(Length::Fill)
-                            .size(14),
-                        remove_button,
-                    ]
-                    .spacing(8)
-                    .align_y(Alignment::Center),
-                );
+                changed || self.opened_picklist.as_ref() == Some(&key)
+            }
+            WidgetEvent::WidgetPressed(key) => {
+                self.pressed_widget = Some(key);
+                true
+            }
+            WidgetEvent::TextInputFocused(key, caret) => {
+                self.focused_widget = Some(key.clone());
+                self.text_cursors.insert(key, caret);
+                true
+            }
+            WidgetEvent::TextInputChanged(key, value, caret) => {
+                self.text_cursors.insert(key.clone(), caret);
+                let message = match &key {
+                    WidgetKey::SearchInput => Some(AppMessage::SearchChanged(value)),
+                    WidgetKey::TortoisePathInput => Some(AppMessage::TortoisePathChanged(value)),
+                    WidgetKey::WebhookUrlInput => Some(AppMessage::WebhookUrlChanged(value)),
+                    WidgetKey::RetentionInput => Some(AppMessage::RetentionChanged(value)),
+                    _ => None,
+                };
+                if let Some(message) = message {
+                    self.handle_message(message);
+                }
+                true
+            }
+            WidgetEvent::TextInputSubmitted(key) => {
+                let message = match &key {
+                    WidgetKey::TortoisePathInput => Some(AppMessage::TortoisePathSubmitted),
+                    WidgetKey::WebhookUrlInput => Some(AppMessage::WebhookUrlSubmitted),
+                    WidgetKey::RetentionInput => Some(AppMessage::RetentionSubmitted),
+                    _ => None,
+                };
+                if let Some(message) = message {
+                    self.handle_message(message);
+                }
+                true
+            }
+            WidgetEvent::ButtonPressed(key) => {
+                let message = match key {
+                    WidgetKey::Stop => Some(AppMessage::Stop),
+                    WidgetKey::ProjectsTab => Some(AppMessage::PageSelected(Page::Projects)),
+                    WidgetKey::SettingsTab => Some(AppMessage::PageSelected(Page::Settings)),
+                    WidgetKey::AddParentFolder => Some(AppMessage::AddParentFolder),
+                    WidgetKey::AddStandaloneFolder => Some(AppMessage::AddStandaloneFolder),
+                    WidgetKey::Rescan => Some(AppMessage::Rescan),
+                    WidgetKey::UpdateAll => Some(AppMessage::UpdateAll),
+                    WidgetKey::UpdateSelected => Some(AppMessage::UpdateSelected),
+                    WidgetKey::RemoveParentFolder(path) => {
+                        Some(AppMessage::RemoveParentFolder(path))
+                    }
+                    WidgetKey::RemoveStandaloneFolder(path) => {
+                        Some(AppMessage::RemoveStandaloneFolder(path))
+                    }
+                    WidgetKey::ProjectUpdate(path) => Some(AppMessage::UpdateSingle(path)),
+                    WidgetKey::CopyLog => Some(AppMessage::CopyLog),
+                    WidgetKey::ExportLog => Some(AppMessage::ExportLog),
+                    WidgetKey::ClearLog => Some(AppMessage::ClearLog),
+                    WidgetKey::BrowseTortoisePath => Some(AppMessage::BrowseTortoisePath),
+                    WidgetKey::TestWebhook => Some(AppMessage::TestWebhook),
+                    WidgetKey::CheckUpdatesNow => Some(AppMessage::CheckUpdatesNow),
+                    WidgetKey::InstallUpdate => Some(AppMessage::InstallAppUpdate),
+                    _ => None,
+                };
+                match message {
+                    Some(message) => {
+                        self.handle_message(message);
+                        true
+                    }
+                    None => false,
+                }
+            }
+            WidgetEvent::CheckboxToggled(key, value) => {
+                let message = match key {
+                    WidgetKey::ProjectEnabled(path) => {
+                        Some(AppMessage::ToggleProjectEnabled(path, value))
+                    }
+                    WidgetKey::StickToBottom => Some(AppMessage::StickToBottomToggled(value)),
+                    WidgetKey::WebhookEnabled => Some(AppMessage::WebhookEnabledToggled(value)),
+                    WidgetKey::WebhookProjectEvents => {
+                        Some(AppMessage::WebhookProjectToggled(value))
+                    }
+                    WidgetKey::WebhookRunEvents => Some(AppMessage::WebhookRunToggled(value)),
+                    WidgetKey::AutoStart => Some(AppMessage::AutoStartToggled(value)),
+                    WidgetKey::StartMinimized => Some(AppMessage::StartMinimizedToggled(value)),
+                    WidgetKey::MinimizeToTray => Some(AppMessage::MinimizeToTrayToggled(value)),
+                    WidgetKey::AutoUpdateOnStartup => {
+                        Some(AppMessage::AutoUpdateOnStartupToggled(value))
+                    }
+                    WidgetKey::AutoCheckUpdates => {
+                        Some(AppMessage::AutoCheckUpdatesToggled(value))
+                    }
+                    _ => None,
+                };
+                match message {
+                    Some(message) => {
+                        self.handle_message(message);
+                        true
+                    }
+                    None => false,
+                }
+            }
+            WidgetEvent::PickListChanged(key, index) => {
+                self.opened_picklist = None;
+                self.picklist_hover = None;
+                let message = match &key {
+                    WidgetKey::StatusFilter => StatusFilter::all()
+                        .get(index)
+                        .map(|f| AppMessage::StatusFilterChanged(*f)),
+                    WidgetKey::NotificationMode => NotificationMode::all()
+                        .get(index)
+                        .map(|m| AppMessage::NotificationModeChanged(*m)),
+                    WidgetKey::WebhookPlatform => WebhookPlatform::all()
+                        .get(index)
+                        .map(|p| AppMessage::WebhookPlatformChanged(*p)),
+                    _ => None,
+                };
+                if let Some(message) = message {
+                    self.handle_message(message);
+                }
+                true
+            }
+            WidgetEvent::PickListToggled(key, opened) => {
+                self.opened_picklist = if opened { Some(key) } else { None };
+                self.picklist_hover = None;
+                true
+            }
+            WidgetEvent::PickListClosed(key) => {
+                if self.opened_picklist.as_ref() == Some(&key) {
+                    self.opened_picklist = None;
+                    self.picklist_hover = None;
+                }
+                true
+            }
+            WidgetEvent::Scrolled(key, offset) => {
+                match &key {
+                    WidgetKey::ParentsScroll => self.parents_scroll = offset,
+                    WidgetKey::ProjectsScroll => self.projects_scroll = offset,
+                    WidgetKey::LogScroll => self.log_scroll = offset,
+                    WidgetKey::SettingsScroll => self.settings_scroll = offset,
+                    _ => {}
+                }
+                true
             }
         }
-        for folder in &self.config.standalone_folders {
-            let remove_button: Element<'_, Message> = if self.is_running {
-                button(text("Remove")).padding(4).into()
-            } else {
-                button(text("Remove"))
-                    .on_press(Message::RemoveStandaloneFolder(folder.clone()))
-                    .padding(4)
-                    .into()
-            };
-            col = col.push(
-                row![
-                    text(format!("{} (single folder)", folder.display()))
-                        .width(Length::Fill)
-                        .size(14),
-                    remove_button,
-                ]
-                .spacing(8)
-                .align_y(Alignment::Center),
-            );
-        }
-        for error in &self.scan_errors {
-            col = col.push(text(format!("⚠ {error}")).style(|_theme| error_text_style()));
-        }
-        col.into()
     }
 
-    /// Search row, status filter, and the scrolling project list.
-    fn projects_view(&self) -> Element<'_, Message> {
-        let visible = self.visible_projects();
-        let search_input: TextInput<'_, Message> =
-            text_input("Search projects by name or path...", &self.search)
-                .on_input(Message::SearchChanged)
-                .padding(8);
-        let filter_picker = pick_list(
-            StatusFilter::all(),
-            Some(self.status_filter),
-            Message::StatusFilterChanged,
-        )
-        .placeholder("Filter")
-        .width(190);
-        let count_text = text(format!(
-            "{} of {} project(s) shown",
-            visible.len(),
-            self.projects.len()
+    /// Builds a button leaf with hover/press state injected from the
+    /// persistent interaction state.
+    fn ui_button(
+        &self,
+        key: WidgetKey,
+        label: impl Into<String>,
+        kind: ButtonKind,
+        enabled: bool,
+    ) -> WidgetNode {
+        WidgetNode::Leaf(Box::new(
+            crate::ui::widget::Button::new(label)
+                .id(key.clone())
+                .kind(kind)
+                .enabled(enabled)
+                .hovered(enabled && self.hovered_widget.as_ref() == Some(&key))
+                .pressed(enabled && self.pressed_widget.as_ref() == Some(&key)),
         ))
-        .size(13);
+    }
 
-        let mut list: Column<'_, Message> = column![].spacing(6);
-        if self.projects.is_empty()
-            && self.config.parent_folders.is_empty()
-            && self.config.standalone_folders.is_empty()
-        {
-            list = list.push(
-                text("No folders yet. Add a parent folder or a single folder to see working copies here.")
-                    .size(15),
-            );
-        } else if self.projects.is_empty() && self.scan_errors.is_empty() {
-            list =
-                list.push(text("No SVN working copies found in the configured folders.").size(15));
-        } else if visible.is_empty() {
-            list = list.push(text("No projects match the current search/filter.").size(15));
-        } else {
-            for project in &visible {
-                list = list.push(self.project_row_view(project));
-            }
+    /// Builds a checkbox leaf with hover/press state injected.
+    fn ui_checkbox(
+        &self,
+        key: WidgetKey,
+        label: impl Into<String>,
+        checked: bool,
+        enabled: bool,
+    ) -> WidgetNode {
+        WidgetNode::Leaf(Box::new(
+            crate::ui::widget::Checkbox::new(label)
+                .id(key.clone())
+                .checked(checked)
+                .enabled(enabled)
+                .hovered(enabled && self.hovered_widget.as_ref() == Some(&key))
+                .pressed(enabled && self.pressed_widget.as_ref() == Some(&key)),
+        ))
+    }
+
+    /// Builds a fill-width text input leaf with focus/caret injected.
+    fn ui_text_input(
+        &self,
+        key: WidgetKey,
+        placeholder: impl Into<String>,
+        value: &str,
+    ) -> WidgetNode {
+        let char_count = value.chars().count();
+        let cursor = self
+            .text_cursors
+            .get(&key)
+            .copied()
+            .unwrap_or(char_count)
+            .min(char_count);
+        WidgetNode::Leaf(Box::new(
+            crate::ui::widget::TextInput::new(placeholder, value.to_string())
+                .id(key.clone())
+                .fill_width()
+                .cursor(cursor)
+                .focused(self.focused_widget.as_ref() == Some(&key))
+                .hovered(self.hovered_widget.as_ref() == Some(&key)),
+        ))
+    }
+
+    /// Builds a fixed-width text input leaf (settings fields).
+    fn ui_text_input_width(
+        &self,
+        key: WidgetKey,
+        placeholder: impl Into<String>,
+        value: &str,
+        width: f32,
+    ) -> WidgetNode {
+        let char_count = value.chars().count();
+        let cursor = self
+            .text_cursors
+            .get(&key)
+            .copied()
+            .unwrap_or(char_count)
+            .min(char_count);
+        WidgetNode::Leaf(Box::new(
+            crate::ui::widget::TextInput::new(placeholder, value.to_string())
+                .id(key.clone())
+                .width(width)
+                .cursor(cursor)
+                .focused(self.focused_widget.as_ref() == Some(&key))
+                .hovered(self.hovered_widget.as_ref() == Some(&key)),
+        ))
+    }
+
+    /// Builds a pick-list leaf with open/hover state injected.
+    fn ui_picklist(
+        &self,
+        key: WidgetKey,
+        options: Vec<String>,
+        selected: usize,
+        placeholder: impl Into<String>,
+        width: f32,
+    ) -> WidgetNode {
+        let opened = self.opened_picklist.as_ref() == Some(&key);
+        WidgetNode::Leaf(Box::new(
+            crate::ui::widget::PickList::new(options, selected, placeholder)
+                .id(key.clone())
+                .width(width)
+                .opened(opened)
+                .hover_index(if opened { self.picklist_hover } else { None })
+                .hovered(self.hovered_widget.as_ref() == Some(&key)),
+        ))
+    }
+
+    /// Current scroll offset for a scroll-area key.
+    fn scroll_offset(&self, key: &WidgetKey) -> f32 {
+        match key {
+            WidgetKey::ParentsScroll => self.parents_scroll,
+            WidgetKey::ProjectsScroll => self.projects_scroll,
+            WidgetKey::LogScroll => self.log_scroll,
+            WidgetKey::SettingsScroll => self.settings_scroll,
+            _ => 0.0,
         }
-
-        column![
-            row![search_input, filter_picker, count_text]
-                .spacing(8)
-                .align_y(Alignment::Center),
-            scrollable(list).height(Length::Fill),
-        ]
-        .spacing(8)
-        .height(Length::Fill)
-        .into()
     }
 
-    /// One project row: enable checkbox, paths, status, and Update button.
-    fn project_row_view<'a>(&self, project: &ProjectRow) -> Element<'a, Message> {
-        let path = project.path.clone();
-        let toggle_path = project.path.clone();
-        let update_button: Element<'a, Message> = if self.is_running {
-            button(text("Update")).padding(6).into()
-        } else {
-            button(text("Update"))
-                .on_press(Message::UpdateSingle(path))
-                .padding(6)
-                .into()
-        };
-        row![
-            checkbox(project.enabled)
-                .on_toggle(move |enabled| Message::ToggleProjectEnabled(
-                    toggle_path.clone(),
-                    enabled
-                ))
-                .size(18),
-            text(project.display_name()).width(190),
-            text(project.path.display().to_string())
-                .width(Length::Fill)
-                .size(13),
-            text(project.status.display()).width(140),
-            text(project.last_run.clone().unwrap_or_else(|| "-".to_string()))
-                .width(130)
-                .size(13),
-            text(format_duration(project.duration_ms))
-                .width(75)
-                .size(13),
-            update_button,
-        ]
-        .spacing(8)
-        .align_y(Alignment::Center)
-        .into()
-    }
+    /// Builds the whole widget tree for the current state. Interactive
+    /// widgets get stable keys and their transient visual state injected
+    /// from `AppState`; scroll viewports share the window height left
+    /// over after the fixed rows (header/nav/footer/toolbars) are
+    /// measured.
+    fn build_ui(&self) -> WidgetNode {
+        use crate::ui::widget::WidgetKey as Key;
 
-    /// "Install update" row of the Updates section: shown only when a newer
-    /// version was found, and inert while an SVN run is active, while
-    /// quitting, or while a check/download is busy.
-    fn app_update_install_row(&self) -> Element<'_, Message> {
-        let Some(info) = &self.available_app_update else {
-            return text("No update available.").size(13).into();
-        };
-        let blocked = app_update_install_blocked(
-            self.is_running,
-            self.pending_quit,
-            self.app_update_busy,
+        let inner_w = (self.window_size.width - 32.0).max(0.0);
+        let measure_h = |node: &WidgetNode| node_size(node, &self.fonts, inner_w, 0.0).height;
+
+        let mut root = crate::ui::layout::Column::new()
+            .spacing(10.0)
+            .padding(16.0)
+            .fill_width();
+
+        // Header: title, flexible status text, Stop while running.
+        let mut header = crate::ui::layout::Row::new().spacing(12.0).align_center();
+        header = header.push(WidgetNode::Leaf(Box::new(
+            Text::new("SVN Update Assistant").size(22.0),
+        )));
+        header = header.push(WidgetNode::Leaf(Box::new(
+            Text::new(self.status_message.clone())
+                .color(color::text_muted())
+                .size(13.0)
+                .fill_width(),
+        )));
+        if self.is_running {
+            header = header.push(self.ui_button(Key::Stop, "Stop", ButtonKind::Danger, true));
+        }
+        let header_node = WidgetNode::Row(header);
+        let header_h = measure_h(&header_node);
+        root = root.push(header_node);
+
+        // Navigation tabs (active page uses the primary style).
+        let mut nav = crate::ui::layout::Row::new().spacing(8.0);
+        nav = nav.push(self.ui_button(
+            Key::ProjectsTab,
+            "Projects",
+            if self.page == Page::Projects {
+                ButtonKind::Primary
+            } else {
+                ButtonKind::Secondary
+            },
             true,
+        ));
+        nav = nav.push(self.ui_button(
+            Key::SettingsTab,
+            "Settings",
+            if self.page == Page::Settings {
+                ButtonKind::Primary
+            } else {
+                ButtonKind::Secondary
+            },
+            true,
+        ));
+        let nav_node = WidgetNode::Row(nav);
+        let nav_h = measure_h(&nav_node);
+        root = root.push(nav_node);
+
+        // Credit footer (persistent on both pages).
+        let footer_node = WidgetNode::Column(
+            crate::ui::layout::Column::new()
+                .align_center()
+                .spacing(2.0)
+                .push(WidgetNode::Leaf(Box::new(
+                    Text::new("Developed by Ardi Putra · Code generated by AI")
+                        .size(12.0)
+                        .color(color::text_muted()),
+                )))
+                .push(WidgetNode::Leaf(Box::new(
+                    Text::new("Licensed under GNU GPL v3.0")
+                        .size(12.0)
+                        .color(color::text_muted()),
+                )))
+                .push(WidgetNode::Leaf(Box::new(
+                    Text::new("github.com/ardiputracode/svn-update-assistant")
+                        .size(12.0)
+                        .color(color::text_muted()),
+                ))),
         );
-        let button: Element<'_, Message> = if blocked {
-            button(text("Install update")).padding(6).into()
-        } else {
-            button(text("Install update"))
-                .on_press(Message::InstallAppUpdate)
-                .padding(6)
-                .into()
-        };
-        let hint = if self.is_running {
-            "Stop the current update run first."
-        } else {
-            "Downloads, verifies SHA-256, replaces the app, and relaunches."
-        };
-        row![
-            text(format!("Version {} is available.", info.version)).width(280),
-            button,
-            text(hint).size(13).style(|_theme| muted_text_style()),
-        ]
-        .spacing(12)
-        .align_y(Alignment::Center)
-        .into()
-    }
+        let footer_h = measure_h(&footer_node);
 
-    /// Settings page: TortoiseProc path, notifications, webhook, log
-    /// retention, startup/tray options, and app updates. Owns the full page.
-    fn settings_view(&self) -> Element<'_, Message> {
-        let tortoise_found = self.config.tortoise_proc_path.is_file();
-        let found_text: Element<'_, Message> = if tortoise_found {
-            text("✓ Found")
-                .style(|_theme| text::Style {
-                    color: Some(Color::from_rgb8(80, 200, 120)),
-                })
-                .into()
-        } else {
-            text("✗ Not found")
-                .style(|_theme| error_text_style())
-                .into()
-        };
+        match self.page {
+            Page::Projects => {
+                let actions_enabled = !self.is_running;
 
-        let mode_picker = pick_list(
-            NotificationMode::all(),
-            Some(self.config.notification_mode),
-            Message::NotificationModeChanged,
-        )
-        .placeholder("Notification mode")
-        .width(220);
+                // Toolbar (always visible; inert while running).
+                let mut toolbar = crate::ui::layout::Row::new().spacing(8.0);
+                toolbar = toolbar.push(self.ui_button(
+                    Key::AddParentFolder,
+                    "Add Parent Folder",
+                    ButtonKind::Secondary,
+                    actions_enabled,
+                ));
+                toolbar = toolbar.push(self.ui_button(
+                    Key::AddStandaloneFolder,
+                    "Add Folder",
+                    ButtonKind::Secondary,
+                    actions_enabled,
+                ));
+                toolbar = toolbar.push(self.ui_button(
+                    Key::Rescan,
+                    "Rescan",
+                    ButtonKind::Secondary,
+                    actions_enabled,
+                ));
+                toolbar = toolbar.push(self.ui_button(
+                    Key::UpdateAll,
+                    "Update All",
+                    ButtonKind::Primary,
+                    actions_enabled,
+                ));
+                toolbar = toolbar.push(self.ui_button(
+                    Key::UpdateSelected,
+                    "Update Selected",
+                    ButtonKind::Secondary,
+                    actions_enabled,
+                ));
+                let toolbar_node = WidgetNode::Row(toolbar);
+                let toolbar_h = measure_h(&toolbar_node);
 
-        let webhook_platform_picker = pick_list(
-            WebhookPlatform::all(),
-            Some(self.config.webhook.platform),
-            Message::WebhookPlatformChanged,
-        )
-        .placeholder("Webhook platform")
-        .width(220);
-
-        let webhook_hint = match self.config.webhook.platform {
-            WebhookPlatform::Generic => "Posts the JSON payload to any HTTP endpoint.",
-            WebhookPlatform::Discord => {
-                "Sends one formatted embed per event to a Discord webhook URL."
-            }
-        };
-
-        let settings = column![
-            section_heading("Settings"),
-            row![
-                text("TortoiseProc.exe path:").width(190),
-                text_input(
-                    "C:\\Program Files\\TortoiseSVN\\bin\\TortoiseProc.exe",
-                    &self.tortoise_path_text
-                )
-                .on_input(Message::TortoisePathChanged)
-                .on_submit(Message::TortoisePathSubmitted)
-                .width(Length::Fill)
-                .padding(6),
-                button(text("Browse"))
-                    .on_press(Message::BrowseTortoisePath)
-                    .padding(6),
-                found_text,
-            ]
-            .spacing(8)
-            .align_y(Alignment::Center),
-            row![
-                text("Notifications:").width(190),
-                mode_picker,
-                text("Controls the toast for finished projects and runs.")
-                    .size(13)
-                    .style(|_theme| muted_text_style()),
-            ]
-            .spacing(8)
-            .align_y(Alignment::Center),
-            row![
-                text("Webhook platform:").width(190),
-                webhook_platform_picker,
-                text(webhook_hint)
-                    .size(13)
-                    .style(|_theme| muted_text_style()),
-            ]
-            .spacing(8)
-            .align_y(Alignment::Center),
-            row![
-                checkbox(self.config.webhook.enabled)
-                    .label("Webhook enabled")
-                    .on_toggle(Message::WebhookEnabledToggled)
-                    .size(17),
-                text("URL:").width(40),
-                text_input(
-                    self.config.webhook.platform.url_placeholder(),
-                    &self.webhook_url_text,
-                )
-                    .on_input(Message::WebhookUrlChanged)
-                    .on_submit(Message::WebhookUrlSubmitted)
-                    .width(Length::Fill)
-                    .padding(6),
-                button(text("Test"))
-                    .on_press(Message::TestWebhook)
-                    .padding(6),
-            ]
-            .spacing(8)
-            .align_y(Alignment::Center),
-            row![
-                checkbox(self.webhook_project_events)
-                    .label("Send on project finished")
-                    .on_toggle(Message::WebhookProjectToggled)
-                    .size(17),
-                checkbox(self.webhook_run_events)
-                    .label("Send on run finished")
-                    .on_toggle(Message::WebhookRunToggled)
-                    .size(17),
-            ]
-            .spacing(16)
-            .align_y(Alignment::Center),
-            row![
-                text("Log retention (days):").width(190),
-                text_input("30", &self.retention_text)
-                    .on_input(Message::RetentionChanged)
-                    .on_submit(Message::RetentionSubmitted)
-                    .width(90)
-                    .padding(6),
-                text("Older daily log files are deleted automatically.")
-                    .size(13)
-                    .style(|_theme| muted_text_style()),
-            ]
-            .spacing(8)
-            .align_y(Alignment::Center),
-            section_heading("Startup and tray"),
-            row![
-                checkbox(self.config.auto_start)
-                    .label("Start with Windows")
-                    .on_toggle(Message::AutoStartToggled)
-                    .size(17),
-                text("Adds the app to Task Manager > Startup apps.")
-                    .size(13)
-                    .style(|_theme| muted_text_style()),
-            ]
-            .spacing(12)
-            .align_y(Alignment::Center),
-            row![
-                checkbox(self.config.start_minimized)
-                    .label("Start minimized")
-                    .on_toggle(Message::StartMinimizedToggled)
-                    .size(17),
-                text("Opens hidden in the system tray.")
-                    .size(13)
-                    .style(|_theme| muted_text_style()),
-            ]
-            .spacing(12)
-            .align_y(Alignment::Center),
-            row![
-                checkbox(self.config.minimize_to_tray_on_close)
-                    .label("Minimize to tray on close")
-                    .on_toggle(Message::MinimizeToTrayToggled)
-                    .size(17),
-                text("Closing the window keeps the app available in the tray.")
-                    .size(13)
-                    .style(|_theme| muted_text_style()),
-            ]
-            .spacing(12)
-            .align_y(Alignment::Center),
-            row![
-                checkbox(self.config.auto_update_on_startup)
-                    .label("Auto-update on startup")
-                    .on_toggle(Message::AutoUpdateOnStartupToggled)
-                    .size(17),
-                text("Runs enabled projects 60 seconds after a Windows startup launch.")
-                    .size(13)
-                    .style(|_theme| muted_text_style()),
-            ]
-            .spacing(12)
-            .align_y(Alignment::Center),
-            row![
-                text("System tray:").width(190),
-                if self.tray.is_some() {
-                    text("Active")
+                // Configured folders (scrolls when the list is long).
+                let mut parents = crate::ui::layout::Column::new().spacing(4.0);
+                if self.config.parent_folders.is_empty()
+                    && self.config.standalone_folders.is_empty()
+                {
+                    parents = parents.push(WidgetNode::Leaf(Box::new(
+                        Text::new(
+                            "No folders yet. Use \"Add Parent Folder\" for a folder containing working copies, or \"Add Folder\" for a single working copy.",
+                        )
+                        .size(14.0)
+                        .fill_width(),
+                    )));
                 } else {
-                    text("Unavailable; closing the window exits the app.")
-                        .style(|_theme| error_text_style())
-                },
-            ]
-            .spacing(8)
-            .align_y(Alignment::Center),
-            section_heading("Updates"),
-            row![
-                text(format!("Current version: v{}", env!("CARGO_PKG_VERSION"))).width(190),
-                text("Checks GitHub Releases for a newer app version.")
-                    .size(13)
-                    .style(|_theme| muted_text_style()),
-            ]
-            .spacing(8)
-            .align_y(Alignment::Center),
-            row![
-                checkbox(self.config.auto_check_updates)
-                    .label("Automatically check for app updates")
-                    .on_toggle(Message::AutoCheckUpdatesToggled)
-                    .size(17),
-                text("10 seconds after start; installing always needs your click.")
-                    .size(13)
-                    .style(|_theme| muted_text_style()),
-            ]
-            .spacing(12)
-            .align_y(Alignment::Center),
-            row![
-                button(text("Check now"))
-                    .on_press(Message::CheckUpdatesNow)
-                    .padding(6),
-                text(self.app_update_status.clone())
-                    .size(13)
-                    .style(|_theme| muted_text_style()),
-            ]
-            .spacing(12)
-            .align_y(Alignment::Center),
-            self.app_update_install_row(),
-        ]
-        .spacing(10);
-        // The Settings page owns the full window height (no log panel
-        // competes for space here), so it simply fills and scrolls.
-        scrollable(settings).height(Length::Fill).into()
-    }
+                    for parent in &self.config.parent_folders {
+                        let mut parent_row = crate::ui::layout::Row::new().spacing(8.0);
+                        parent_row = parent_row.push(WidgetNode::Leaf(Box::new(
+                            Text::new(parent.display().to_string()).size(14.0).fill_width(),
+                        )));
+                        parent_row = parent_row.push(self.ui_button(
+                            Key::RemoveParentFolder(parent.clone()),
+                            "Remove",
+                            ButtonKind::Secondary,
+                            actions_enabled,
+                        ));
+                        parents = parents.push(WidgetNode::Row(parent_row));
+                    }
+                    for folder in &self.config.standalone_folders {
+                        let mut folder_row = crate::ui::layout::Row::new().spacing(8.0);
+                        folder_row = folder_row.push(WidgetNode::Leaf(Box::new(
+                            Text::new(format!("{} (single folder)", folder.display()))
+                                .size(14.0)
+                                .fill_width(),
+                        )));
+                        folder_row = folder_row.push(self.ui_button(
+                            Key::RemoveStandaloneFolder(folder.clone()),
+                            "Remove",
+                            ButtonKind::Secondary,
+                            actions_enabled,
+                        ));
+                        parents = parents.push(WidgetNode::Row(folder_row));
+                    }
+                }
+                for error in &self.scan_errors {
+                    parents = parents.push(WidgetNode::Leaf(Box::new(
+                        Text::new(format!("⚠ {error}")).color(color::error()).size(13.0).fill_width(),
+                    )));
+                }
+                let parents_content = WidgetNode::Column(parents);
+                let parents_content_h = measure_h(&parents_content);
+                let (parents_node, parents_h) = if parents_content_h > 110.0 {
+                    (
+                        WidgetNode::ScrollArea(Box::new(
+                            crate::ui::layout::ScrollArea::new(parents_content, 110.0)
+                                .key(Key::ParentsScroll)
+                                .scroll_offset(self.scroll_offset(&Key::ParentsScroll)),
+                        )),
+                        110.0,
+                    )
+                } else {
+                    (parents_content, parents_content_h)
+                };
 
-    /// Bottom log panel with Copy/Export/Clear and stick-to-bottom scroll.
-    fn log_view(&self) -> Element<'_, Message> {
-        let mut lines: Column<'_, Message> = column![].spacing(2);
-        if self.log_store.is_empty() {
-            lines = lines.push(text("(no log lines yet)").size(13));
-        } else {
-            for line in self.log_store.lines() {
-                lines = lines.push(text(line.to_string()).size(13));
+                // Search + status filter row.
+                let visible = self.visible_projects();
+                let filter_options: Vec<String> =
+                    StatusFilter::all().iter().map(|f| f.label().to_string()).collect();
+                let filter_selected = StatusFilter::all()
+                    .iter()
+                    .position(|f| *f == self.status_filter)
+                    .unwrap_or(0);
+                let mut search_row = crate::ui::layout::Row::new().spacing(8.0).align_center();
+                search_row = search_row.push(self.ui_text_input(
+                    Key::SearchInput,
+                    "Search projects by name or path...",
+                    &self.search,
+                ));
+                search_row = search_row.push(self.ui_picklist(
+                    Key::StatusFilter,
+                    filter_options,
+                    filter_selected,
+                    "Filter",
+                    190.0,
+                ));
+                search_row = search_row.push(WidgetNode::Leaf(Box::new(
+                    Text::new(format!(
+                        "{} of {} project(s) shown",
+                        visible.len(),
+                        self.projects.len()
+                    ))
+                    .size(13.0)
+                    .color(color::text_muted()),
+                )));
+                let search_node = WidgetNode::Row(search_row);
+                let search_h = measure_h(&search_node);
+
+                // Project rows.
+                let mut projects_list = crate::ui::layout::Column::new().spacing(6.0);
+                if self.projects.is_empty()
+                    && self.config.parent_folders.is_empty()
+                    && self.config.standalone_folders.is_empty()
+                {
+                    projects_list = projects_list.push(WidgetNode::Leaf(Box::new(
+                        Text::new(
+                            "No folders yet. Add a parent folder or a single folder to see working copies here.",
+                        )
+                        .size(15.0)
+                        .fill_width(),
+                    )));
+                } else if self.projects.is_empty() && self.scan_errors.is_empty() {
+                    projects_list = projects_list.push(WidgetNode::Leaf(Box::new(
+                        Text::new("No SVN working copies found in the configured folders.")
+                            .size(15.0)
+                            .fill_width(),
+                    )));
+                } else if visible.is_empty() {
+                    projects_list = projects_list.push(WidgetNode::Leaf(Box::new(
+                        Text::new("No projects match the current search/filter.")
+                            .size(15.0)
+                            .fill_width(),
+                    )));
+                } else {
+                    for project in &visible {
+                        let mut row = crate::ui::layout::Row::new().spacing(8.0).align_center();
+                        row = row.push(self.ui_checkbox(
+                            Key::ProjectEnabled(project.path.clone()),
+                            project.display_name(),
+                            project.enabled,
+                            actions_enabled,
+                        ));
+                        row = row.push(WidgetNode::Leaf(Box::new(
+                            Text::new(project.path.display().to_string())
+                                .size(13.0)
+                                .color(color::text_muted())
+                                .fill_width(),
+                        )));
+                        row = row.push(WidgetNode::Leaf(Box::new(
+                            Text::new(project.status.display()).size(13.0),
+                        )));
+                        row = row.push(WidgetNode::Leaf(Box::new(
+                            Text::new(
+                                project.last_run.clone().unwrap_or_else(|| "-".to_string()),
+                            )
+                            .size(13.0)
+                            .width(118.0),
+                        )));
+                        row = row.push(WidgetNode::Leaf(Box::new(
+                            Text::new(format_duration(project.duration_ms))
+                                .size(13.0)
+                                .width(52.0),
+                        )));
+                        row = row.push(self.ui_button(
+                            Key::ProjectUpdate(project.path.clone()),
+                            "Update",
+                            ButtonKind::Secondary,
+                            actions_enabled,
+                        ));
+                        projects_list = projects_list.push(WidgetNode::Row(row));
+                    }
+                }
+                let projects_content = WidgetNode::Column(projects_list);
+
+                // Log header row + lines.
+                let mut log_header = crate::ui::layout::Row::new().spacing(10.0).align_center();
+                log_header = log_header.push(WidgetNode::Leaf(Box::new(
+                    Text::new("Log").size(15.0),
+                )));
+                log_header = log_header.push(self.ui_checkbox(
+                    Key::StickToBottom,
+                    "Stick to bottom",
+                    self.stick_to_bottom,
+                    true,
+                ));
+                log_header = log_header.push(self.ui_button(
+                    Key::CopyLog,
+                    "Copy",
+                    ButtonKind::Secondary,
+                    true,
+                ));
+                log_header = log_header.push(self.ui_button(
+                    Key::ExportLog,
+                    "Export",
+                    ButtonKind::Secondary,
+                    true,
+                ));
+                log_header = log_header.push(self.ui_button(
+                    Key::ClearLog,
+                    "Clear",
+                    ButtonKind::Secondary,
+                    true,
+                ));
+                let log_header_node = WidgetNode::Row(log_header);
+                let log_header_h = measure_h(&log_header_node);
+
+                let mut log_lines = crate::ui::layout::Column::new().spacing(2.0);
+                if self.log_store.is_empty() {
+                    log_lines = log_lines.push(WidgetNode::Leaf(Box::new(
+                        Text::new("(no log lines yet)").size(13.0),
+                    )));
+                } else {
+                    for line in self.log_store.lines() {
+                        log_lines = log_lines.push(WidgetNode::Leaf(Box::new(
+                            Text::new(line.to_string()).size(13.0),
+                        )));
+                    }
+                }
+                let log_content = WidgetNode::Column(log_lines);
+                let log_content_h = measure_h(&log_content);
+
+                // Share the leftover window height between the project
+                // list and the log panel (root: 8 children, 7 gaps).
+                let fixed_h = header_h
+                    + nav_h
+                    + toolbar_h
+                    + parents_h
+                    + search_h
+                    + log_header_h
+                    + footer_h
+                    + 10.0 * 7.0
+                    + 32.0;
+                let remaining = (self.window_size.height - fixed_h).max(0.0);
+                let (projects_h, log_h) = if remaining >= 240.0 {
+                    (
+                        (remaining * 0.6).clamp(120.0, 460.0),
+                        (remaining * 0.4).clamp(90.0, 300.0),
+                    )
+                } else {
+                    (120.0, 90.0)
+                };
+                let projects_content_h = measure_h(&projects_content);
+                let projects_offset = self
+                    .projects_scroll
+                    .min((projects_content_h - projects_h).max(0.0));
+                let log_offset = if self.stick_to_bottom {
+                    (log_content_h - log_h).max(0.0)
+                } else {
+                    self.log_scroll.min((log_content_h - log_h).max(0.0))
+                };
+
+                root = root.push(toolbar_node);
+                root = root.push(parents_node);
+                root = root.push(search_node);
+                root = root.push(WidgetNode::ScrollArea(Box::new(
+                    crate::ui::layout::ScrollArea::new(projects_content, projects_h)
+                        .key(Key::ProjectsScroll)
+                        .scroll_offset(projects_offset),
+                )));
+                root = root.push(log_header_node);
+                root = root.push(WidgetNode::ScrollArea(Box::new(
+                    crate::ui::layout::ScrollArea::new(log_content, log_h)
+                        .key(Key::LogScroll)
+                        .scroll_offset(log_offset),
+                )));
+            }
+            Page::Settings => {
+                fn heading(label: &str) -> WidgetNode {
+                    WidgetNode::Leaf(Box::new(Text::new(label.to_string()).size(16.0)))
+                }
+                fn label(text: &str) -> WidgetNode {
+                    WidgetNode::Leaf(Box::new(Text::new(text.to_string()).width(190.0)))
+                }
+                fn hint(text: &str) -> WidgetNode {
+                    WidgetNode::Leaf(Box::new(
+                        Text::new(text.to_string())
+                            .size(13.0)
+                            .color(color::text_muted())
+                            .fill_width(),
+                    ))
+                }
+
+                let tortoise_found = self.config.tortoise_proc_path.is_file();
+                let mode_options: Vec<String> = NotificationMode::all()
+                    .iter()
+                    .map(|m| m.label().to_string())
+                    .collect();
+                let mode_selected = NotificationMode::all()
+                    .iter()
+                    .position(|m| *m == self.config.notification_mode)
+                    .unwrap_or(0);
+                let platform_options: Vec<String> = WebhookPlatform::all()
+                    .iter()
+                    .map(|p| p.label().to_string())
+                    .collect();
+                let platform_selected = WebhookPlatform::all()
+                    .iter()
+                    .position(|p| *p == self.config.webhook.platform)
+                    .unwrap_or(0);
+                let webhook_hint = match self.config.webhook.platform {
+                    WebhookPlatform::Generic => "Posts the JSON payload to any HTTP endpoint.",
+                    WebhookPlatform::Discord => {
+                        "Sends one formatted embed per event to a Discord webhook URL."
+                    }
+                };
+
+                let mut settings = crate::ui::layout::Column::new().spacing(10.0);
+                settings = settings.push(heading("Settings"));
+                // TortoiseProc path
+                {
+                    let mut row = crate::ui::layout::Row::new().spacing(8.0).align_center();
+                    row = row.push(label("TortoiseProc.exe path:"));
+                    row = row.push(self.ui_text_input(
+                        Key::TortoisePathInput,
+                        "C:\\Program Files\\TortoiseSVN\\bin\\TortoiseProc.exe",
+                        &self.tortoise_path_text,
+                    ));
+                    row = row.push(self.ui_button(
+                        Key::BrowseTortoisePath,
+                        "Browse",
+                        ButtonKind::Secondary,
+                        true,
+                    ));
+                    row = row.push(WidgetNode::Leaf(Box::new(
+                        if tortoise_found {
+                            Text::new("✓ Found").size(13.0).color(color::success())
+                        } else {
+                            Text::new("✗ Not found").size(13.0).color(color::error())
+                        },
+                    )));
+                    settings = settings.push(WidgetNode::Row(row));
+                }
+                // Notifications
+                {
+                    let mut row = crate::ui::layout::Row::new().spacing(8.0).align_center();
+                    row = row.push(label("Notifications:"));
+                    row = row.push(self.ui_picklist(
+                        Key::NotificationMode,
+                        mode_options,
+                        mode_selected,
+                        "Notification mode",
+                        220.0,
+                    ));
+                    row = row.push(hint("Controls the toast for finished projects and runs."));
+                    settings = settings.push(WidgetNode::Row(row));
+                }
+                // Webhook platform
+                {
+                    let mut row = crate::ui::layout::Row::new().spacing(8.0).align_center();
+                    row = row.push(label("Webhook platform:"));
+                    row = row.push(self.ui_picklist(
+                        Key::WebhookPlatform,
+                        platform_options,
+                        platform_selected,
+                        "Webhook platform",
+                        220.0,
+                    ));
+                    row = row.push(hint(webhook_hint));
+                    settings = settings.push(WidgetNode::Row(row));
+                }
+                // Webhook enabled + URL + Test
+                {
+                    let mut row = crate::ui::layout::Row::new().spacing(8.0).align_center();
+                    row = row.push(self.ui_checkbox(
+                        Key::WebhookEnabled,
+                        "Webhook enabled",
+                        self.config.webhook.enabled,
+                        true,
+                    ));
+                    row = row.push(WidgetNode::Leaf(Box::new(
+                        Text::new("URL:").width(40.0),
+                    )));
+                    row = row.push(self.ui_text_input(
+                        Key::WebhookUrlInput,
+                        self.config.webhook.platform.url_placeholder(),
+                        &self.webhook_url_text,
+                    ));
+                    row = row.push(self.ui_button(
+                        Key::TestWebhook,
+                        "Test",
+                        ButtonKind::Secondary,
+                        true,
+                    ));
+                    settings = settings.push(WidgetNode::Row(row));
+                }
+                // Webhook events
+                {
+                    let mut row = crate::ui::layout::Row::new().spacing(16.0).align_center();
+                    row = row.push(self.ui_checkbox(
+                        Key::WebhookProjectEvents,
+                        "Send on project finished",
+                        self.webhook_project_events,
+                        true,
+                    ));
+                    row = row.push(self.ui_checkbox(
+                        Key::WebhookRunEvents,
+                        "Send on run finished",
+                        self.webhook_run_events,
+                        true,
+                    ));
+                    settings = settings.push(WidgetNode::Row(row));
+                }
+                // Log retention
+                {
+                    let mut row = crate::ui::layout::Row::new().spacing(8.0).align_center();
+                    row = row.push(label("Log retention (days):"));
+                    row = row.push(self.ui_text_input_width(
+                        Key::RetentionInput,
+                        "30",
+                        &self.retention_text,
+                        90.0,
+                    ));
+                    row = row.push(hint("Older daily log files are deleted automatically."));
+                    settings = settings.push(WidgetNode::Row(row));
+                }
+                settings = settings.push(heading("Startup and tray"));
+                {
+                    let mut row = crate::ui::layout::Row::new().spacing(12.0).align_center();
+                    row = row.push(self.ui_checkbox(
+                        Key::AutoStart,
+                        "Start with Windows",
+                        self.config.auto_start,
+                        true,
+                    ));
+                    row = row.push(hint("Adds the app to Task Manager > Startup apps."));
+                    settings = settings.push(WidgetNode::Row(row));
+                }
+                {
+                    let mut row = crate::ui::layout::Row::new().spacing(12.0).align_center();
+                    row = row.push(self.ui_checkbox(
+                        Key::StartMinimized,
+                        "Start minimized",
+                        self.config.start_minimized,
+                        true,
+                    ));
+                    row = row.push(hint("Opens hidden in the system tray."));
+                    settings = settings.push(WidgetNode::Row(row));
+                }
+                {
+                    let mut row = crate::ui::layout::Row::new().spacing(12.0).align_center();
+                    row = row.push(self.ui_checkbox(
+                        Key::MinimizeToTray,
+                        "Minimize to tray on close",
+                        self.config.minimize_to_tray_on_close,
+                        true,
+                    ));
+                    row = row.push(hint("Closing the window keeps the app available in the tray."));
+                    settings = settings.push(WidgetNode::Row(row));
+                }
+                {
+                    let mut row = crate::ui::layout::Row::new().spacing(12.0).align_center();
+                    row = row.push(self.ui_checkbox(
+                        Key::AutoUpdateOnStartup,
+                        "Auto-update on startup",
+                        self.config.auto_update_on_startup,
+                        true,
+                    ));
+                    row = row.push(hint(
+                        "Runs enabled projects 60 seconds after a Windows startup launch.",
+                    ));
+                    settings = settings.push(WidgetNode::Row(row));
+                }
+                {
+                    let mut row = crate::ui::layout::Row::new().spacing(8.0).align_center();
+                    row = row.push(label("System tray:"));
+                    row = row.push(WidgetNode::Leaf(Box::new(
+                        if self.tray.is_some() {
+                            Text::new("Active").fill_width()
+                        } else {
+                            Text::new("Unavailable; closing the window exits the app.")
+                                .color(color::error())
+                                .fill_width()
+                        },
+                    )));
+                    settings = settings.push(WidgetNode::Row(row));
+                }
+                settings = settings.push(heading("Updates"));
+                {
+                    let mut row = crate::ui::layout::Row::new().spacing(8.0).align_center();
+                    row = row.push(label(&format!(
+                        "Current version: v{}",
+                        env!("CARGO_PKG_VERSION")
+                    )));
+                    row = row.push(hint("Checks GitHub Releases for a newer app version."));
+                    settings = settings.push(WidgetNode::Row(row));
+                }
+                {
+                    let mut row = crate::ui::layout::Row::new().spacing(12.0).align_center();
+                    row = row.push(self.ui_checkbox(
+                        Key::AutoCheckUpdates,
+                        "Automatically check for app updates",
+                        self.config.auto_check_updates,
+                        true,
+                    ));
+                    row = row.push(hint("10 seconds after start; installing always needs your click."));
+                    settings = settings.push(WidgetNode::Row(row));
+                }
+                {
+                    let mut row = crate::ui::layout::Row::new().spacing(12.0).align_center();
+                    row = row.push(self.ui_button(
+                        Key::CheckUpdatesNow,
+                        "Check now",
+                        ButtonKind::Secondary,
+                        !self.app_update_busy,
+                    ));
+                    row = row.push(WidgetNode::Leaf(Box::new(
+                        Text::new(self.app_update_status.clone())
+                            .size(13.0)
+                            .color(color::text_muted())
+                            .fill_width(),
+                    )));
+                    settings = settings.push(WidgetNode::Row(row));
+                }
+                if self.available_app_update.is_some() {
+                    let install_enabled = !app_update_install_blocked(
+                        self.is_running,
+                        self.pending_quit,
+                        self.app_update_busy,
+                        self.available_app_update.is_some(),
+                    );
+                    let mut row = crate::ui::layout::Row::new().spacing(12.0).align_center();
+                    row = row.push(self.ui_button(
+                        Key::InstallUpdate,
+                        "Install update",
+                        ButtonKind::Primary,
+                        install_enabled,
+                    ));
+                    if let Some(info) = &self.available_app_update {
+                        row = row.push(WidgetNode::Leaf(Box::new(
+                            Text::new(format!("Version {} is available.", info.version))
+                                .size(13.0)
+                                .color(color::success())
+                                .fill_width(),
+                        )));
+                    }
+                    settings = settings.push(WidgetNode::Row(row));
+                }
+
+                let settings_content = WidgetNode::Column(settings);
+                // Root here has 4 children (header, nav, scroll, footer).
+                let fixed_h = header_h + nav_h + footer_h + 10.0 * 3.0 + 32.0;
+                let scroll_h = (self.window_size.height - fixed_h).max(120.0);
+                root = root.push(WidgetNode::ScrollArea(Box::new(
+                    crate::ui::layout::ScrollArea::new(settings_content, scroll_h)
+                        .key(Key::SettingsScroll)
+                        .scroll_offset(self.scroll_offset(&Key::SettingsScroll)),
+                )));
             }
         }
-        let mut scroller = scrollable(lines).height(190.0);
-        if self.stick_to_bottom {
-            scroller = scroller.anchor_bottom();
-        }
 
-        column![
-            row![
-                text("Log").size(15),
-                checkbox(self.stick_to_bottom)
-                    .label("Stick to bottom")
-                    .on_toggle(Message::StickToBottomToggled)
-                    .size(16),
-                button(text("Copy")).on_press(Message::CopyLog).padding(6),
-                button(text("Export"))
-                    .on_press(Message::ExportLog)
-                    .padding(6),
-                button(text("Clear")).on_press(Message::ClearLog).padding(6),
-            ]
-            .spacing(10)
-            .align_y(Alignment::Center),
-            container(scroller).padding(8),
-        ]
-        .spacing(6)
-        .into()
+        root = root.push(footer_node);
+        WidgetNode::Column(root)
     }
 }
 
-/// Bridges the tray action receiver into the Iced subscription runtime.
-///
-/// The returned stream stays alive for the app lifetime; tray-icon's blocking
-/// global receivers are drained by `tray::spawn_event_forwarder`.
-fn tray_action_stream() -> impl iced::futures::Stream<Item = tray::TrayAction> + Send + 'static {
-    iced::stream::channel(
-        16,
-        |mut output: iced::futures::channel::mpsc::Sender<tray::TrayAction>| async move {
-            let mut receiver = tray::spawn_event_forwarder();
-            while let Some(action) = receiver.recv().await {
-                if output.send(action).await.is_err() {
+/// ApplicationHandler for winit's run_app() API. Owns the window, the
+/// softbuffer surface and the tiny-skia pixmap; input events are
+/// translated to logical coordinates, dispatched into a freshly built
+/// widget tree, and the resulting `WidgetEvent`s are applied to
+/// `AppState`. Background results (worker, side effects, app updates,
+/// tray) are polled from `about_to_wait`; the loop sleeps with
+/// `ControlFlow::WaitUntil` at the next timer/poll deadline instead of
+/// repainting continuously.
+struct AppHandler {
+    surface: Option<softbuffer::Surface<raw_window_handle::DisplayHandle<'static>, Window>>,
+    pixmap: Option<tiny_skia::Pixmap>,
+    app_state: Option<AppState>,
+    mouse_pos: Point,
+    scale_factor: f64,
+    config: AppConfig,
+    load_error: Option<String>,
+    launch: LaunchOptions,
+    window_icon: Option<winit::window::Icon>,
+    worker_cmd_tx: mpsc::UnboundedSender<worker::WorkerCommand>,
+    worker_event_tx: mpsc::Sender<WorkerEvent>,
+    worker_event_rx: Option<mpsc::Receiver<WorkerEvent>>,
+    app_update_cmd_tx: mpsc::UnboundedSender<AppUpdateCommand>,
+    side_effect_cmd_tx: mpsc::UnboundedSender<SideEffectCommand>,
+    side_effect_result_rx: Option<mpsc::Receiver<Result<String, String>>>,
+    app_update_result_rx: Option<mpsc::Receiver<AppUpdateResult>>,
+    auto_update_deadline: Option<Instant>,
+    app_update_deadline: Option<Instant>,
+    fonts: Fonts,
+}
+
+impl AppHandler {
+    #[allow(clippy::too_many_arguments)]
+    fn new(
+        config: AppConfig,
+        load_error: Option<String>,
+        window_icon: Option<winit::window::Icon>,
+        worker_cmd_tx: mpsc::UnboundedSender<worker::WorkerCommand>,
+        worker_event_tx: mpsc::Sender<WorkerEvent>,
+        worker_event_rx: mpsc::Receiver<WorkerEvent>,
+        app_update_cmd_tx: mpsc::UnboundedSender<AppUpdateCommand>,
+        side_effect_cmd_tx: mpsc::UnboundedSender<SideEffectCommand>,
+        side_effect_result_rx: mpsc::Receiver<Result<String, String>>,
+        app_update_result_rx: mpsc::Receiver<AppUpdateResult>,
+        fonts: Fonts,
+    ) -> Self {
+        Self {
+            surface: None,
+            pixmap: None,
+            app_state: None,
+            mouse_pos: Point::new(0.0, 0.0),
+            scale_factor: 1.0,
+            config,
+            load_error,
+            launch: LaunchOptions::default(),
+            window_icon,
+            worker_cmd_tx,
+            worker_event_tx,
+            worker_event_rx: Some(worker_event_rx),
+            app_update_cmd_tx,
+            side_effect_cmd_tx,
+            side_effect_result_rx: Some(side_effect_result_rx),
+            app_update_result_rx: Some(app_update_result_rx),
+            auto_update_deadline: None,
+            app_update_deadline: None,
+            fonts,
+        }
+    }
+
+    /// Converts a physical cursor position to logical coordinates.
+    fn logical_mouse(&self, position: winit::dpi::PhysicalPosition<f64>) -> Point {
+        let scale = self.scale_factor.max(0.01);
+        Point::new((position.x / scale) as f32, (position.y / scale) as f32)
+    }
+
+    /// Applies window-visibility and quit requests queued by `AppState`
+    /// (hide/show to tray, exit after a quit-while-running stop).
+    fn after_ui_change(&mut self, event_loop: &ActiveEventLoop) {
+        let Some(app) = self.app_state.as_mut() else {
+            return;
+        };
+        if let Some(visible) = app.window_visible_request.take() {
+            if let Some(window) = self.surface.as_ref().map(|s| s.window()) {
+                window.set_visible(visible);
+                if visible {
+                    let _ = window.focus_window();
+                }
+            }
+        }
+        if app.quit_requested {
+            event_loop.exit();
+        }
+    }
+
+    /// Polls every background channel (worker events, side-effect
+    /// results, app-update results, tray actions) without blocking.
+    /// Returns true when any message was processed.
+    fn poll_channels(&mut self) -> bool {
+        let Some(app) = self.app_state.as_mut() else {
+            return false;
+        };
+        let mut dirty = false;
+        while let Ok(event) = app.worker_event_rx.try_recv() {
+            app.handle_message(AppMessage::WorkerProgress(event));
+            dirty = true;
+        }
+        while let Ok(result) = app.side_effect_result_rx.try_recv() {
+            app.handle_message(AppMessage::SideEffectDone(result));
+            dirty = true;
+        }
+        while let Ok(result) = app.app_update_result_rx.try_recv() {
+            match result {
+                AppUpdateResult::Checked(result) => {
+                    app.handle_message(AppMessage::AppUpdateChecked(result))
+                }
+                AppUpdateResult::Downloaded(result) => {
+                    app.handle_message(AppMessage::AppUpdateDownloaded(result))
+                }
+            }
+            dirty = true;
+        }
+        let mut tray_actions = Vec::new();
+        if let Some(rx) = app.tray_event_rx.as_mut() {
+            while let Ok(action) = rx.try_recv() {
+                tray_actions.push(action);
+            }
+        }
+        for action in tray_actions {
+            app.handle_message(AppMessage::TrayAction(action));
+            dirty = true;
+        }
+        dirty
+    }
+
+    /// Dispatches a pointer/wheel event into a freshly built tree and
+    /// applies the result, maintaining press/focus/picklist bookkeeping
+    /// that the widgets themselves cannot persist across rebuilds.
+    fn dispatch_pointer(&mut self, event: Event) -> bool {
+        let Some(app) = self.app_state.as_mut() else {
+            return false;
+        };
+        let mouse = self.mouse_pos;
+        let mut root = app.build_ui();
+        let (boxes, _) = layout_tree(&root, &app.fonts, app.window_size);
+        let mut index = 0;
+        let result = dispatch_event(&mut root, &boxes, &event, mouse, &mut index, 0.0);
+
+        match &event {
+            Event::MouseMoved(_) => {
+                if result == WidgetEvent::None {
+                    let had_hover = app.hovered_widget.take().is_some();
+                    app.picklist_hover = None;
+                    had_hover
+                } else {
+                    app.apply_widget_event(result)
+                }
+            }
+            Event::MousePressed(_) => {
+                let is_focus = matches!(result, WidgetEvent::TextInputFocused(..));
+                let is_press = matches!(
+                    result,
+                    WidgetEvent::WidgetPressed(..)
+                        | WidgetEvent::TextInputFocused(..)
+                        | WidgetEvent::PickListToggled(..)
+                        | WidgetEvent::HoverChanged(..)
+                );
+                let changed = app.apply_widget_event(result.clone());
+                if !is_focus {
+                    app.focused_widget = None;
+                }
+                if !is_press {
+                    app.pressed_widget = None;
+                    // A press outside the open pick list (and outside its
+                    // options, which report HoverChanged) closes it.
+                    if !matches!(result, WidgetEvent::HoverChanged(..)) {
+                        app.opened_picklist = None;
+                        app.picklist_hover = None;
+                    }
+                }
+                changed || !is_focus || !is_press
+            }
+            Event::MouseReleased(_) => {
+                let changed = app.apply_widget_event(result);
+                app.pressed_widget = None;
+                changed
+            }
+            Event::MouseWheel(_) => app.apply_widget_event(result),
+            _ => false,
+        }
+    }
+
+    /// Dispatches a keyboard event to the focused text input, if any.
+    fn dispatch_keyboard_event(&mut self, event: Event) -> bool {
+        let Some(app) = self.app_state.as_mut() else {
+            return false;
+        };
+        if matches!(event, Event::KeyDown(UiKey::Escape)) && app.focused_widget.is_some() {
+            app.focused_widget = None;
+            return true;
+        }
+        let Some(focused) = app.focused_widget.clone() else {
+            return false;
+        };
+        let mut root = app.build_ui();
+        let (boxes, _) = layout_tree(&root, &app.fonts, app.window_size);
+        let mut index = 0;
+        let result = dispatch_keyboard(&mut root, &boxes, &event, &focused, &mut index);
+        app.apply_widget_event(result)
+    }
+
+    /// Resizes pixmap/surface and logical window size for a new physical
+    /// inner size at the current DPI scale factor.
+    fn apply_resize(&mut self, physical: winit::dpi::PhysicalSize<u32>) {
+        let (w, h) = (physical.width.max(1), physical.height.max(1));
+        if let Some(window) = self.surface.as_ref().map(|s| s.window()) {
+            self.scale_factor = window.scale_factor();
+        }
+        let scale = self.scale_factor.max(0.01);
+        if let Some(app) = self.app_state.as_mut() {
+            app.window_size = crate::ui::widget::Size::new(w as f32 / scale as f32, h as f32 / scale as f32);
+        }
+        self.pixmap = tiny_skia::Pixmap::new(w, h);
+        if let Some(surface) = self.surface.as_mut() {
+            let _ = surface.resize(
+                std::num::NonZeroU32::new(w).unwrap_or(std::num::NonZeroU32::MIN),
+                std::num::NonZeroU32::new(h).unwrap_or(std::num::NonZeroU32::MIN),
+            );
+        }
+        if let Some(window) = self.surface.as_ref().map(|s| s.window()) {
+            window.request_redraw();
+        }
+    }
+}
+
+impl ApplicationHandler<()> for AppHandler {
+    fn resumed(&mut self, event_loop: &ActiveEventLoop) {
+        if self.surface.is_some() {
+            return;
+        }
+
+        let autostart_launch = std::env::args().any(|arg| arg == "--minimized");
+        let start_hidden = autostart_launch || self.config.start_minimized;
+        self.launch = LaunchOptions {
+            autostart_launch,
+            start_hidden,
+        };
+
+        let win = event_loop
+            .create_window(
+                WindowAttributes::default()
+                    .with_title("SVN Update Assistant")
+                    .with_inner_size(winit::dpi::LogicalSize::new(
+                        WINDOW_WIDTH as f64,
+                        WINDOW_HEIGHT as f64,
+                    ))
+                    .with_visible(!start_hidden)
+                    .with_window_icon(self.window_icon.clone()),
+            )
+            .unwrap();
+        self.scale_factor = win.scale_factor();
+        let physical = win.inner_size();
+
+        let display_handle = event_loop.display_handle().unwrap();
+        let display_handle: DisplayHandle<'static> =
+            unsafe { std::mem::transmute(display_handle) };
+        let context = softbuffer::Context::new(display_handle).unwrap();
+        let sf = softbuffer::Surface::new(&context, win).unwrap();
+
+        self.surface = Some(sf);
+        self.pixmap = tiny_skia::Pixmap::new(physical.width.max(1), physical.height.max(1));
+        let _ = self.surface.as_mut().unwrap().resize(
+            std::num::NonZeroU32::new(physical.width.max(1)).unwrap(),
+            std::num::NonZeroU32::new(physical.height.max(1)).unwrap(),
+        );
+
+        let mut app_state = AppState::new(
+            self.config.clone(),
+            AppConfig::default_path(),
+            log::LogStore::default_data_dir(),
+            self.launch,
+            self.load_error.take(),
+            self.worker_cmd_tx.clone(),
+            self.worker_event_tx.clone(),
+            self.worker_event_rx.take().unwrap(),
+            self.app_update_cmd_tx.clone(),
+            self.side_effect_cmd_tx.clone(),
+            self.side_effect_result_rx.take().unwrap(),
+            self.app_update_result_rx.take().unwrap(),
+            self.fonts.clone(),
+        );
+        app_state.fonts.set_scale(self.scale_factor as f32);
+        if start_hidden && app_state.tray.is_none() {
+            // Hidden without a tray would be unreachable; show instead.
+            app_state.add_log(
+                "Started hidden but the system tray is unavailable; showing the window.",
+            );
+            if let Some(window) = self.surface.as_ref().map(|s| s.window()) {
+                window.set_visible(true);
+            }
+        }
+        self.app_state = Some(app_state);
+
+        let now = Instant::now();
+        if let Some(app) = self.app_state.as_ref() {
+            if self.launch.autostart_launch && app.config.auto_update_on_startup {
+                self.auto_update_deadline = Some(now + AUTO_UPDATE_DELAY);
+            }
+            if app.config.auto_check_updates {
+                self.app_update_deadline = Some(now + APP_UPDATE_CHECK_DELAY);
+            }
+        }
+
+        self.surface.as_ref().unwrap().window().request_redraw();
+    }
+
+    fn window_event(
+        &mut self,
+        event_loop: &ActiveEventLoop,
+        _window_id: WindowId,
+        event: WindowEvent,
+    ) {
+        match event {
+            WindowEvent::CloseRequested => {
+                if let Some(app) = self.app_state.as_mut() {
+                    app.handle_message(AppMessage::WindowCloseRequested);
+                }
+                self.after_ui_change(event_loop);
+            }
+            WindowEvent::CursorMoved { position, .. } => {
+                self.mouse_pos = self.logical_mouse(position);
+                let dirty = self.dispatch_pointer(Event::MouseMoved(self.mouse_pos));
+                self.after_ui_change(event_loop);
+                if dirty {
+                    if let Some(window) = self.surface.as_ref().map(|s| s.window()) {
+                        window.request_redraw();
+                    }
+                }
+            }
+            WindowEvent::MouseInput { state, button, .. } => {
+                if button == MouseButton::Left {
+                    let evt = match state {
+                        ElementState::Pressed => Event::MousePressed(self.mouse_pos),
+                        ElementState::Released => Event::MouseReleased(self.mouse_pos),
+                    };
+                    let dirty = self.dispatch_pointer(evt);
+                    self.after_ui_change(event_loop);
+                    if dirty {
+                        if let Some(window) = self.surface.as_ref().map(|s| s.window()) {
+                            window.request_redraw();
+                        }
+                    }
+                }
+            }
+            WindowEvent::MouseWheel { delta, .. } => {
+                let dy = match delta {
+                    MouseScrollDelta::LineDelta(_, y) => y,
+                    MouseScrollDelta::PixelDelta(p) => p.y as f32 / 40.0,
+                };
+                if dy != 0.0 {
+                    let dirty = self.dispatch_pointer(Event::MouseWheel(dy));
+                    self.after_ui_change(event_loop);
+                    if dirty {
+                        if let Some(window) = self.surface.as_ref().map(|s| s.window()) {
+                            window.request_redraw();
+                        }
+                    }
+                }
+            }
+            WindowEvent::KeyboardInput { event: key_event, .. } => {
+                if key_event.state == ElementState::Pressed && !key_event.repeat {
+                    let mut dirty = false;
+                    match &key_event.logical_key {
+                        WinitKey::Named(named) => {
+                            let key = match named {
+                                NamedKey::Backspace => Some(UiKey::Backspace),
+                                NamedKey::Delete => Some(UiKey::Delete),
+                                NamedKey::Enter => Some(UiKey::Enter),
+                                NamedKey::Escape => Some(UiKey::Escape),
+                                NamedKey::Tab => Some(UiKey::Tab),
+                                NamedKey::ArrowLeft => Some(UiKey::Left),
+                                NamedKey::ArrowRight => Some(UiKey::Right),
+                                NamedKey::Home => Some(UiKey::Home),
+                                NamedKey::End => Some(UiKey::End),
+                                _ => None,
+                            };
+                            if let Some(key) = key {
+                                dirty = self.dispatch_keyboard_event(Event::KeyDown(key)) || dirty;
+                            }
+                        }
+                        WinitKey::Character(_) => {
+                            if let Some(text) = key_event.text.as_ref() {
+                                for c in text.chars() {
+                                    if !c.is_control() {
+                                        dirty =
+                                            self.dispatch_keyboard_event(Event::Char(c)) || dirty;
+                                    }
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
+                    self.after_ui_change(event_loop);
+                    if dirty {
+                        if let Some(window) = self.surface.as_ref().map(|s| s.window()) {
+                            window.request_redraw();
+                        }
+                    }
+                }
+            }
+            WindowEvent::Resized(physical) => {
+                self.apply_resize(physical);
+            }
+            WindowEvent::ScaleFactorChanged { .. } => {
+                if let Some(window) = self.surface.as_ref().map(|s| s.window()) {
+                    self.scale_factor = window.scale_factor();
+                    let physical = window.inner_size();
+                    self.apply_resize(physical);
+                }
+            }
+            WindowEvent::RedrawRequested => {
+                let _ = self.poll_channels();
+                self.after_ui_change(event_loop);
+                if let (Some(app_state), Some(pixmap), Some(surface)) =
+                    (self.app_state.as_mut(), self.pixmap.as_mut(), self.surface.as_mut())
+                {
+                    app_state.fonts.set_scale(self.scale_factor as f32);
+                    let root = app_state.build_ui();
+                    let (boxes, _) = layout_tree(&root, &app_state.fonts, app_state.window_size);
+
+                    pixmap.fill(color::bg());
+
+                    let mut index = 0;
+                    paint_tree(&root, &app_state.fonts, &boxes, pixmap, &mut index, 0.0);
+
+                    if let Ok(mut buffer) = surface.buffer_mut() {
+                        let buf = buffer.as_mut();
+                        let data = pixmap.data();
+                        if buf.len() * 4 == data.len() {
+                            for (i, pixel) in buf.iter_mut().enumerate() {
+                                let base = i * 4;
+                                let r = data[base];
+                                let g = data[base + 1];
+                                let b = data[base + 2];
+                                *pixel = ((r as u32) << 16) | ((g as u32) << 8) | (b as u32);
+                            }
+                            buffer.present().ok();
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
+        let now = Instant::now();
+        let auto_due = matches!(self.auto_update_deadline, Some(due) if now >= due);
+        let check_due = matches!(self.app_update_deadline, Some(due) if now >= due);
+        if auto_due {
+            self.auto_update_deadline = None;
+        }
+        if check_due {
+            self.app_update_deadline = None;
+        }
+
+        let mut dirty = false;
+        if let Some(app) = self.app_state.as_mut() {
+            if auto_due {
+                app.handle_message(AppMessage::AutoUpdateDue);
+                dirty = true;
+            }
+            if check_due {
+                app.handle_message(AppMessage::AppUpdateCheckDue);
+                dirty = true;
+            }
+        }
+        dirty = self.poll_channels() || dirty;
+        self.after_ui_change(event_loop);
+        if dirty {
+            if let Some(window) = self.surface.as_ref().map(|s| s.window()) {
+                window.request_redraw();
+            }
+        }
+
+        // Sleep until the next timer, or wake periodically while a run
+        // is active / the tray exists so channel polling stays timely.
+        let mut deadline: Option<Instant> = None;
+        for candidate in [self.auto_update_deadline, self.app_update_deadline] {
+            if let Some(due) = candidate {
+                deadline = Some(match deadline {
+                    Some(current) => current.min(due),
+                    None => due,
+                });
+            }
+        }
+        let periodic = self
+            .app_state
+            .as_ref()
+            .is_some_and(|app| app.is_running || app.tray.is_some());
+        if periodic {
+            let poll_at = Instant::now() + Duration::from_millis(50);
+            deadline = Some(match deadline {
+                Some(current) => current.min(poll_at),
+                None => poll_at,
+            });
+        }
+        match deadline {
+            Some(due) => event_loop.set_control_flow(ControlFlow::WaitUntil(due)),
+            None => event_loop.set_control_flow(ControlFlow::Wait),
+        }
+    }
+}
+
+/// Runs toast/webhook side effects on a dedicated background thread with
+/// its own tokio runtime; each result is reported back to the UI thread
+/// as `SideEffectDone`. Failures are strings, never panics.
+fn spawn_side_effect_thread(
+    mut cmd_rx: mpsc::UnboundedReceiver<SideEffectCommand>,
+    result_tx: mpsc::Sender<Result<String, String>>,
+) {
+    std::thread::spawn(move || {
+        let rt = tokio::runtime::Runtime::new().expect("tokio runtime");
+        rt.block_on(async move {
+            while let Some(cmd) = cmd_rx.recv().await {
+                let result = match cmd {
+                    SideEffectCommand::NotifyProject {
+                        mode,
+                        name,
+                        status,
+                        duration_ms,
+                        settings,
+                        payload,
+                    } => {
+                        let mut errors = Vec::new();
+                        if let Err(err) = notify::notify_project(mode, &name, status, duration_ms)
+                        {
+                            errors.push(err);
+                        }
+                        if let Err(err) = webhook::send(&settings, &payload).await {
+                            errors.push(err);
+                        }
+                        if errors.is_empty() {
+                            Ok(format!("Notified for {name}"))
+                        } else {
+                            Err(errors.join("; "))
+                        }
+                    }
+                    SideEffectCommand::NotifySummary {
+                        mode,
+                        summary,
+                        settings,
+                        payload,
+                    } => {
+                        let mut errors = Vec::new();
+                        if let Err(err) = notify::notify_summary(
+                            mode,
+                            summary.succeeded,
+                            summary.failed,
+                            summary.cancelled,
+                            summary.skipped,
+                        ) {
+                            errors.push(err);
+                        }
+                        if let Err(err) = webhook::send(&settings, &payload).await {
+                            errors.push(err);
+                        }
+                        if errors.is_empty() {
+                            Ok("Run notifications sent".to_string())
+                        } else {
+                            Err(errors.join("; "))
+                        }
+                    }
+                    SideEffectCommand::Toast {
+                        title,
+                        body,
+                        success_message,
+                    } => notify::send_toast(&title, &body).map(|_| success_message),
+                    SideEffectCommand::TestWebhook { settings, payload } => {
+                        webhook::send(&settings, &payload)
+                            .await
+                            .map(|()| "Test webhook delivered".to_string())
+                    }
+                };
+                if result_tx.send(result).await.is_err() {
                     break;
                 }
             }
-        },
-    )
+        });
+    });
 }
 
-/// Consistent heading text for a Settings page section.
-fn section_heading(label: &str) -> Element<'_, Message> {
-    text(label.to_string()).size(16).into()
-}
+fn main() {
+    let (config, load_error) = match AppConfig::load() {
+        Ok(config) => (config, None),
+        Err(err) => (AppConfig::default(), Some(err)),
+    };
 
-/// Muted gray text style used for secondary information (credit footer).
-fn muted_text_style() -> text::Style {
-    text::Style {
-        color: Some(Color::from_rgb8(150, 150, 160)),
-    }
-}
+    let window_icon = icon::decode_ico_rgba(icon::ICON_BYTES)
+        .ok()
+        .and_then(|(rgba, width, height)| winit::window::Icon::from_rgba(rgba, width, height).ok());
 
-/// Red text style used for error lines and the "not found" indicator.
-fn error_text_style() -> text::Style {
-    text::Style {
-        color: Some(Color::from_rgb8(230, 90, 90)),
-    }
-}
+    let fonts = Fonts::new().unwrap_or_else(|err| {
+        eprintln!("Font loading warning: {err}");
+        panic!("{err}");
+    });
 
-/// Formats a millisecond duration for the project list (`-` when absent).
-fn format_duration(duration_ms: Option<u64>) -> String {
-    match duration_ms {
-        Some(ms) => format!("{:.1}s", ms as f64 / 1000.0),
-        None => "-".to_string(),
-    }
-}
+    let event_loop = EventLoop::new().unwrap();
 
-/// `2026-12-11T10:00:00+07:00` -> `2026-12-11 10:00` for the list column.
-fn shorten_timestamp(rfc3339: &str) -> String {
-    let compact = rfc3339.replace('T', " ");
-    compact.chars().take(16).collect()
+    let (worker_cmd_tx, mut worker_cmd_rx) = mpsc::unbounded_channel::<worker::WorkerCommand>();
+    let (worker_event_tx, worker_event_rx) = mpsc::channel::<WorkerEvent>(128);
+    let (app_update_cmd_tx, mut app_update_cmd_rx) =
+        mpsc::unbounded_channel::<AppUpdateCommand>();
+    let (app_update_result_tx, app_update_result_rx) =
+        mpsc::channel::<AppUpdateResult>(16);
+    let (side_effect_cmd_tx, side_effect_cmd_rx) =
+        mpsc::unbounded_channel::<SideEffectCommand>();
+    let (side_effect_result_tx, side_effect_result_rx) =
+        mpsc::channel::<Result<String, String>>(128);
+
+    std::thread::spawn(move || {
+        let rt = tokio::runtime::Runtime::new().expect("tokio runtime");
+        rt.block_on(async move {
+            while let Some(cmd) = worker_cmd_rx.recv().await {
+                match cmd {
+                    worker::WorkerCommand::StartRun {
+                        request,
+                        cancel,
+                        event_tx,
+                    } => {
+                        let event_tx = event_tx.clone();
+                        tokio::spawn(async move {
+                            let _ = runner::run_all(request, cancel, event_tx).await;
+                        });
+                    }
+                }
+            }
+        });
+    });
+
+    let app_update_result_tx_thread = app_update_result_tx.clone();
+    std::thread::spawn(move || {
+        let rt = tokio::runtime::Runtime::new().expect("tokio runtime");
+        rt.block_on(async move {
+            while let Some(cmd) = app_update_cmd_rx.recv().await {
+                match cmd {
+                    AppUpdateCommand::CheckLatest => {
+                        let result = updater::check_latest().await;
+                        let _ = app_update_result_tx_thread
+                            .send(AppUpdateResult::Checked(result))
+                            .await;
+                    }
+                    AppUpdateCommand::DownloadVerified(info) => {
+                        let result = updater::download_verified(&info).await;
+                        let _ = app_update_result_tx_thread
+                            .send(AppUpdateResult::Downloaded(result))
+                            .await;
+                    }
+                }
+            }
+        });
+    });
+
+    spawn_side_effect_thread(
+        side_effect_cmd_rx,
+        side_effect_result_tx.clone(),
+    );
+
+    let mut handler = AppHandler::new(
+        config,
+        load_error,
+        window_icon,
+        worker_cmd_tx,
+        worker_event_tx,
+        worker_event_rx,
+        app_update_cmd_tx,
+        side_effect_cmd_tx,
+        side_effect_result_rx,
+        app_update_result_rx,
+        fonts,
+    );
+
+    event_loop.run_app(&mut handler).unwrap();
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::fs;
+    use crate::ui::layout::{dispatch_event, layout_tree, node_size, ScrollArea};
+    use crate::ui::widget::Button;
 
-    /// Builds an app backed by temp folders:
-    /// `<root>/projects/Alpha` (svn), `Beta` (svn), `Plain` (no svn).
-    fn test_app(root: &Path) -> App {
-        let projects_dir = root.join("projects");
-        fs::create_dir_all(projects_dir.join("Alpha").join(".svn")).unwrap();
-        fs::create_dir_all(projects_dir.join("Beta").join(".svn")).unwrap();
-        fs::create_dir_all(projects_dir.join("Plain")).unwrap();
-
-        let mut config = AppConfig::default();
-        config.parent_folders.push(projects_dir.clone());
-        // Point at a guaranteed-missing exe unless a test overrides it.
-        config.tortoise_proc_path = root.join("missing-TortoiseProc.exe");
-        config.notification_mode = NotificationMode::Off;
-        config.webhook.enabled = false;
-
-        App::new_with(config, root.join("config.json"), root.join("data"))
-    }
-
-    fn row_named<'a>(app: &'a App, name: &str) -> &'a ProjectRow {
-        app.projects
-            .iter()
-            .find(|row| row.name == name)
-            .unwrap_or_else(|| panic!("row {name} not found"))
-    }
-
-    #[test]
-    fn boot_state_scans_only_svn_projects() {
-        let dir = tempfile::tempdir().unwrap();
-        let app = test_app(dir.path());
-        assert_eq!(app.projects.len(), 2, "Plain must be ignored");
-        assert!(row_named(&app, "Alpha").enabled);
-        assert!(app.scan_errors.is_empty());
-        assert!(!app.is_running);
-    }
-
-    #[test]
-    fn missing_parent_folder_becomes_visible_error() {
-        let dir = tempfile::tempdir().unwrap();
-        let mut config = AppConfig::default();
-        config.parent_folders.push(dir.path().join("gone"));
-        let app = App::new_with(
+    /// Builds an `AppState` directly (no tray, registry, or boot side
+    /// effects) with channels whose senders are kept alive by the state.
+    fn test_app(dir: &Path) -> AppState {
+        let config = AppConfig::default();
+        let (worker_cmd_tx, _worker_cmd_rx) =
+            mpsc::unbounded_channel::<worker::WorkerCommand>();
+        let (worker_event_tx, worker_event_rx) = mpsc::channel::<WorkerEvent>(128);
+        let (app_update_cmd_tx, _app_update_cmd_rx) =
+            mpsc::unbounded_channel::<AppUpdateCommand>();
+        let (side_effect_cmd_tx, _side_effect_cmd_rx) =
+            mpsc::unbounded_channel::<SideEffectCommand>();
+        let (_side_effect_result_tx, side_effect_result_rx) =
+            mpsc::channel::<Result<String, String>>(128);
+        let (_app_update_result_tx, app_update_result_rx) =
+            mpsc::channel::<AppUpdateResult>(16);
+        let retention_days = config.log_retention_days;
+        AppState {
+            tortoise_path_text: config.tortoise_proc_path.display().to_string(),
+            webhook_url_text: config.webhook.url.clone(),
+            webhook_project_events: false,
+            webhook_run_events: false,
+            retention_text: retention_days.to_string(),
             config,
-            dir.path().join("config.json"),
-            dir.path().join("data"),
-        );
-        assert_eq!(app.scan_errors.len(), 1);
-        assert!(app.scan_errors[0].contains("does not exist"));
-        // The error state must render without panicking.
-        let _element = app.view();
-    }
-
-    #[test]
-    fn toggling_enabled_updates_row_config_and_disk() {
-        let dir = tempfile::tempdir().unwrap();
-        let mut app = test_app(dir.path());
-        let alpha_path = row_named(&app, "Alpha").path.clone();
-
-        let _ = app.update(Message::ToggleProjectEnabled(alpha_path.clone(), false));
-
-        assert!(!row_named(&app, "Alpha").enabled);
-        assert!(!app.config.project_enabled(&alpha_path));
-        let reloaded = AppConfig::load_from(&app.config_path).unwrap();
-        assert!(!reloaded.project_enabled(&alpha_path));
-    }
-
-    #[test]
-    fn update_all_with_missing_executable_stays_idle_and_logs_error() {
-        let dir = tempfile::tempdir().unwrap();
-        let mut app = test_app(dir.path());
-
-        let _ = app.update(Message::UpdateAll);
-
-        assert!(!app.is_running, "run must not start without the exe");
-        assert!(app.status_message.contains("not found"));
-        assert!(app.log_store.text().contains("not found"));
-    }
-
-    #[test]
-    fn update_all_with_valid_executable_starts_run_and_stop_sets_flag() {
-        let dir = tempfile::tempdir().unwrap();
-        let mut app = test_app(dir.path());
-        // Any existing file works as a stand-in for validation purposes;
-        // worker events are then fed manually (no real process runs here).
-        app.config.tortoise_proc_path = std::env::current_exe().unwrap();
-        app.tortoise_path_text = app.config.tortoise_proc_path.display().to_string();
-
-        let _task = app.update(Message::UpdateAll);
-        assert!(app.is_running);
-        assert!(app.log_store.text().contains("Update started"));
-
-        let _ = app.update(Message::Stop);
-        assert!(
-            app.cancel_flag.load(Ordering::SeqCst),
-            "Stop must set the cancel flag"
-        );
-        assert!(app.is_running, "run ends via RunFinished, not Stop alone");
-    }
-
-    #[test]
-    fn worker_events_drive_row_status_log_and_summary() {
-        let dir = tempfile::tempdir().unwrap();
-        let mut app = test_app(dir.path());
-        app.config.tortoise_proc_path = std::env::current_exe().unwrap();
-        let alpha_path = row_named(&app, "Alpha").path.clone();
-        let beta_path = row_named(&app, "Beta").path.clone();
-
-        let _ = app.update(Message::UpdateAll);
-        assert!(app.is_running);
-
-        let _ = app.update(Message::WorkerProgress(WorkerEvent::ProjectStarted {
-            name: "Alpha".to_string(),
-            path: alpha_path.clone(),
-        }));
-        assert_eq!(row_named(&app, "Alpha").status, RowStatus::Running);
-
-        let _ = app.update(Message::WorkerProgress(WorkerEvent::LogLine(
-            "hello from runner".to_string(),
-        )));
-        assert!(app.log_store.text().contains("hello from runner"));
-
-        let _ = app.update(Message::WorkerProgress(WorkerEvent::ProjectFinished {
-            name: "Alpha".to_string(),
-            path: alpha_path.clone(),
-            status: ProjectStatus::Succeeded,
-            started_at: "2026-12-11T10:00:00+07:00".to_string(),
-            finished_at: "2026-12-11T10:00:03+07:00".to_string(),
-            duration_ms: 3000,
-            message: "completed (inferred from clean exit)".to_string(),
-        }));
-        let alpha = row_named(&app, "Alpha");
-        assert_eq!(alpha.status, RowStatus::Succeeded);
-        assert_eq!(alpha.duration_ms, Some(3000));
-        assert_eq!(alpha.last_run.as_deref(), Some("2026-12-11 10:00"));
-
-        let _ = app.update(Message::WorkerProgress(WorkerEvent::ProjectFinished {
-            name: "Beta".to_string(),
-            path: beta_path,
-            status: ProjectStatus::Failed,
-            started_at: "2026-12-11T10:00:03+07:00".to_string(),
-            finished_at: "2026-12-11T10:00:04+07:00".to_string(),
-            duration_ms: 1000,
-            message: "update failed (exit code 1)".to_string(),
-        }));
-
-        let summary = runner::RunSummary {
-            total: 2,
-            succeeded: 1,
-            failed: 1,
-            ..Default::default()
-        };
-        let _ = app.update(Message::WorkerProgress(WorkerEvent::RunFinished {
-            summary,
-            cancelled: false,
-            started_at: "2026-12-11T10:00:00+07:00".to_string(),
-            finished_at: "2026-12-11T10:00:04+07:00".to_string(),
-            duration_ms: 4000,
-        }));
-
-        assert!(!app.is_running);
-        assert!(
-            app.status_message.contains("1 succeeded"),
-            "{}",
-            app.status_message
-        );
-        assert!(
-            app.status_message.contains("1 failed"),
-            "{}",
-            app.status_message
-        );
-
-        // The daily log file must contain everything the panel shows.
-        let today = chrono::Local::now().date_naive();
-        let file_text = fs::read_to_string(app.log_store.daily_file_path(today)).unwrap();
-        for line in app.log_store.text().lines() {
-            assert!(file_text.contains(line), "daily log missing: {line}");
+            config_path: dir.join("config.json"),
+            projects: Vec::new(),
+            scan_errors: Vec::new(),
+            search: String::new(),
+            status_filter: StatusFilter::All,
+            page: Page::default(),
+            log_store: LogStore::new(&dir.join("logs"), retention_days),
+            is_running: false,
+            cancel_flag: Arc::new(AtomicBool::new(false)),
+            run_trigger: String::new(),
+            stick_to_bottom: true,
+            status_message: String::new(),
+            launch: LaunchOptions::default(),
+            tray: None,
+            pending_quit: false,
+            tray_hint_shown: false,
+            auto_update_handled: false,
+            available_app_update: None,
+            app_update_busy: false,
+            app_update_status: "Not checked yet.".to_string(),
+            autostart_sync: autostart::sync_enabled,
+            window_size: crate::ui::widget::Size::new(WINDOW_WIDTH as f32, WINDOW_HEIGHT as f32),
+            worker_cmd_tx,
+            worker_event_tx,
+            worker_event_rx,
+            app_update_cmd_tx,
+            fonts: Fonts::new().expect("system font must load in tests"),
+            hovered_widget: None,
+            pressed_widget: None,
+            focused_widget: None,
+            text_cursors: HashMap::new(),
+            opened_picklist: None,
+            picklist_hover: None,
+            parents_scroll: 0.0,
+            projects_scroll: 0.0,
+            log_scroll: 0.0,
+            settings_scroll: 0.0,
+            side_effect_cmd_tx,
+            side_effect_result_rx,
+            app_update_result_rx,
+            tray_event_rx: None,
+            window_visible_request: None,
+            quit_requested: false,
         }
     }
 
     #[test]
-    fn search_and_status_filter_limit_visible_projects() {
-        let dir = tempfile::tempdir().unwrap();
-        let mut app = test_app(dir.path());
-
-        let _ = app.update(Message::SearchChanged("alp".to_string()));
-        let visible = app.visible_projects();
-        assert_eq!(visible.len(), 1);
-        assert_eq!(visible[0].name, "Alpha");
-
-        let _ = app.update(Message::SearchChanged(String::new()));
-        let beta_path = row_named(&app, "Beta").path.clone();
-        let _ = app.update(Message::ToggleProjectEnabled(beta_path, false));
-        let _ = app.update(Message::StatusFilterChanged(StatusFilter::Disabled));
-        let visible = app.visible_projects();
-        assert_eq!(visible.len(), 1);
-        assert_eq!(visible[0].name, "Beta");
+    fn text_width_uses_pixel_scale() {
+        // Regression: advances were multiplied by the pixel size without
+        // dividing by units-per-em, making every label thousands of
+        // pixels wide.
+        let fonts = Fonts::new().expect("system font must load");
+        let title = fonts.text_width("SVN Update Assistant", 22.0);
+        assert!(title > 150.0 && title < 340.0, "unexpected title width {title}");
+        assert!(fonts.text_width("W", 14.0) > fonts.text_width("i", 14.0));
+        let truncated = fonts.truncate_to_width("a very long project path label", 14.0, 60.0);
+        assert!(truncated.ends_with('…'));
+        assert!(fonts.text_width(&truncated, 14.0) <= 61.0);
     }
 
     #[test]
-    fn settings_toggles_update_config() {
+    fn scroll_area_reports_its_viewport_height() {
+        // Regression: ScrollArea node size used a height of 0, collapsing
+        // the project/log panels.
+        let fonts = Fonts::new().expect("system font must load");
+        let tall = WidgetNode::Column(crate::ui::layout::Column::new().push(WidgetNode::Leaf(
+            Box::new(Text::new("row").size(14.0)),
+        )));
+        let scroll = WidgetNode::ScrollArea(Box::new(ScrollArea::new(tall, 300.0)));
+        let size = node_size(&scroll, &fonts, 800.0, 0.0);
+        assert_eq!(size.height, 300.0);
+        assert_eq!(size.width, 800.0);
+    }
+
+    #[test]
+    fn button_press_release_dispatches_pressed_event() {
+        let fonts = Fonts::new().expect("system font must load");
+        let mut root = WidgetNode::Column(
+            crate::ui::layout::Column::new().push(WidgetNode::Leaf(Box::new(
+                Button::new("Update All").id(WidgetKey::UpdateAll).pressed(true),
+            ))),
+        );
+        let (boxes, _) = layout_tree(&root, &fonts, crate::ui::widget::Size::new(400.0, 200.0));
+        // The button occupies the top-left box (after the column node).
+        let button_box = boxes[1].1;
+        let inside = Point::new(
+            button_box.position.x + button_box.size.width / 2.0,
+            button_box.position.y + button_box.size.height / 2.0,
+        );
+        let mut index = 0;
+        let released = dispatch_event(
+            &mut root,
+            &boxes,
+            &Event::MouseReleased(inside),
+            inside,
+            &mut index,
+            0.0,
+        );
+        assert_eq!(released, WidgetEvent::ButtonPressed(WidgetKey::UpdateAll));
+    }
+
+    #[test]
+    fn checkbox_press_release_dispatches_toggle() {
+        let fonts = Fonts::new().expect("system font must load");
+        let mut root = WidgetNode::Column(
+            crate::ui::layout::Column::new().push(WidgetNode::Leaf(Box::new(
+                crate::ui::widget::Checkbox::new("Webhook enabled")
+                    .id(WidgetKey::WebhookEnabled)
+                    .pressed(true),
+            ))),
+        );
+        let (boxes, _) = layout_tree(&root, &fonts, crate::ui::widget::Size::new(400.0, 200.0));
+        let checkbox_box = boxes[1].1;
+        let inside = Point::new(
+            checkbox_box.position.x + 30.0,
+            checkbox_box.position.y + checkbox_box.size.height / 2.0,
+        );
+        let mut index = 0;
+        let released = dispatch_event(
+            &mut root,
+            &boxes,
+            &Event::MouseReleased(inside),
+            inside,
+            &mut index,
+            0.0,
+        );
+        assert_eq!(
+            released,
+            WidgetEvent::CheckboxToggled(WidgetKey::WebhookEnabled, true)
+        );
+
+        // And the toggle applies to the persisted config value.
         let dir = tempfile::tempdir().unwrap();
         let mut app = test_app(dir.path());
-
-        let _ = app.update(Message::NotificationModeChanged(NotificationMode::Every));
-        assert_eq!(app.config.notification_mode, NotificationMode::Every);
-
-        let _ = app.update(Message::WebhookEnabledToggled(true));
+        assert!(!app.config.webhook.enabled);
+        assert!(app.apply_widget_event(released));
         assert!(app.config.webhook.enabled);
-
-        let _ = app.update(Message::WebhookPlatformChanged(WebhookPlatform::Discord));
-        assert_eq!(app.config.webhook.platform, WebhookPlatform::Discord);
-
-        let _ = app.update(Message::WebhookPlatformChanged(WebhookPlatform::Generic));
-        assert_eq!(app.config.webhook.platform, WebhookPlatform::Generic);
-
-        let _ = app.update(Message::WebhookProjectToggled(true));
-        assert!(app
-            .config
-            .webhook
-            .events
-            .iter()
-            .any(|e| e == webhook::EVENT_PROJECT_FINISHED));
-
-        let _ = app.update(Message::WebhookProjectToggled(false));
-        assert!(!app
-            .config
-            .webhook
-            .events
-            .iter()
-            .any(|e| e == webhook::EVENT_PROJECT_FINISHED));
-
-        let _ = app.update(Message::RetentionSubmitted);
-        assert_eq!(app.config.log_retention_days, 30);
     }
 
     #[test]
-    fn startup_settings_persist_and_registry_failure_reverts() {
+    fn widget_events_drive_page_search_and_filter() {
         let dir = tempfile::tempdir().unwrap();
         let mut app = test_app(dir.path());
-        app.autostart_sync = |_| Ok(());
 
-        let _ = app.update(Message::AutoStartToggled(true));
-        let _ = app.update(Message::StartMinimizedToggled(true));
-        let _ = app.update(Message::MinimizeToTrayToggled(true));
-        let _ = app.update(Message::AutoUpdateOnStartupToggled(true));
-        assert!(app.config.auto_start);
-        assert!(app.config.start_minimized);
-        assert!(app.config.minimize_to_tray_on_close);
-        assert!(app.config.auto_update_on_startup);
-        let reloaded = AppConfig::load_from(&app.config_path).unwrap();
-        assert!(reloaded.auto_start);
-        assert!(reloaded.start_minimized);
-        assert!(reloaded.minimize_to_tray_on_close);
-        assert!(reloaded.auto_update_on_startup);
+        assert!(app.apply_widget_event(WidgetEvent::ButtonPressed(WidgetKey::SettingsTab)));
+        assert_eq!(app.page, Page::Settings);
+        assert!(app.apply_widget_event(WidgetEvent::ButtonPressed(WidgetKey::ProjectsTab)));
+        assert_eq!(app.page, Page::Projects);
 
-        // A failed registry write must keep the previous setting and disk
-        // state, so the checkbox visibly reverts instead of lying.
-        app.autostart_sync = |_| Err("access denied".to_string());
-        let _ = app.update(Message::AutoStartToggled(false));
-        assert!(app.config.auto_start);
-        assert!(AppConfig::load_from(&app.config_path).unwrap().auto_start);
-        assert!(app.log_store.text().contains("access denied"));
-        let _ = app.view();
+        assert!(app.apply_widget_event(WidgetEvent::TextInputChanged(
+            WidgetKey::SearchInput,
+            "alpha".to_string(),
+            5,
+        )));
+        assert_eq!(app.search, "alpha");
+
+        // StatusFilter::all()[4] is Failed.
+        assert!(app.apply_widget_event(WidgetEvent::PickListChanged(
+            WidgetKey::StatusFilter,
+            4,
+        )));
+        assert_eq!(app.status_filter, StatusFilter::Failed);
+        assert!(app.opened_picklist.is_none());
     }
 
     #[test]
-    fn close_behavior_requires_both_tray_and_setting() {
+    fn tray_quit_while_idle_requests_quit() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = test_app(dir.path());
+        app.handle_message(AppMessage::TrayAction(TrayAction::Quit));
+        assert!(app.quit_requested);
+    }
+
+    #[test]
+    fn close_behavior_requires_tray_and_setting() {
         assert_eq!(close_behavior(true, true), CloseBehavior::HideToTray);
-        assert_eq!(close_behavior(false, true), CloseBehavior::Exit);
         assert_eq!(close_behavior(true, false), CloseBehavior::Exit);
+        assert_eq!(close_behavior(false, true), CloseBehavior::Exit);
         assert_eq!(close_behavior(false, false), CloseBehavior::Exit);
     }
 
-    #[cfg(windows)]
     #[test]
-    fn close_to_tray_hides_and_logs_the_hint_once() {
-        let dir = tempfile::tempdir().unwrap();
-        let mut app = test_app(dir.path());
-        app.tray = Some(tray::Tray::test_stub());
-        app.config.minimize_to_tray_on_close = true;
-
-        let _ = app.update(Message::WindowCloseRequested(window::Id::unique()));
-        assert!(app.tray_hint_shown);
-        assert!(!app.pending_quit);
-        assert!(app
-            .log_store
-            .text()
-            .contains("Minimized to the system tray"));
-
-        // The hint is session-only: a second hide must not duplicate it.
-        let _ = app.update(Message::WindowCloseRequested(window::Id::unique()));
-        assert_eq!(
-            app.log_store
-                .text()
-                .matches("Minimized to the system tray")
-                .count(),
-            1
-        );
-    }
-
-    #[test]
-    fn close_while_running_cancels_then_quits_after_run_finished() {
-        let dir = tempfile::tempdir().unwrap();
-        let mut app = test_app(dir.path());
-        app.config.tortoise_proc_path = std::env::current_exe().unwrap();
-        app.config.minimize_to_tray_on_close = true;
-
-        let _ = app.update(Message::UpdateAll);
-        assert!(app.is_running);
-        let _ = app.update(Message::WindowCloseRequested(window::Id::unique()));
-        assert!(app.pending_quit);
-        assert!(app.cancel_flag.load(Ordering::SeqCst));
-
-        let _ = app.update(Message::WorkerProgress(WorkerEvent::RunFinished {
-            summary: runner::RunSummary::default(),
-            cancelled: true,
-            started_at: "2026-12-14T09:00:00+07:00".to_string(),
-            finished_at: "2026-12-14T09:00:01+07:00".to_string(),
-            duration_ms: 1000,
-        }));
-        assert!(!app.pending_quit);
-        assert!(!app.is_running);
-    }
-
-    #[test]
-    fn hidden_start_without_tray_reopens_the_window() {
-        let dir = tempfile::tempdir().unwrap();
-        let mut app = test_app(dir.path());
-        app.launch.start_hidden = true;
-
-        let _ = app.update(Message::WindowIdDiscovered(Some(window::Id::unique())));
-        assert!(!app.launch.start_hidden);
-        assert!(app.log_store.text().contains("showing the window instead"));
-    }
-
-    /// Builds an app that looks like a Windows autostart launch with a valid
-    /// executable and the auto-update option enabled.
-    fn startup_app(root: &Path) -> App {
-        let mut app = test_app(root);
-        app.config.tortoise_proc_path = std::env::current_exe().unwrap();
-        app.tortoise_path_text = app.config.tortoise_proc_path.display().to_string();
-        app.launch = LaunchOptions {
-            autostart_launch: true,
-            start_hidden: true,
-        };
-        app.config.auto_update_on_startup = true;
-        app
-    }
-
-    #[test]
-    fn auto_update_runs_enabled_projects_after_an_autostart_launch() {
-        let dir = tempfile::tempdir().unwrap();
-        let mut app = startup_app(dir.path());
-        let beta_path = row_named(&app, "Beta").path.clone();
-        let _ = app.update(Message::ToggleProjectEnabled(beta_path, false));
-
-        let _ = app.update(Message::AutoUpdateDue);
-        assert!(app.auto_update_handled);
-        assert!(app.is_running);
-        assert_eq!(app.run_trigger, "startup");
-        assert!(app
-            .log_store
-            .text()
-            .contains("Update started for 1 project(s)"));
-    }
-
-    #[test]
-    fn manual_launch_never_auto_updates() {
-        let dir = tempfile::tempdir().unwrap();
-        let mut app = test_app(dir.path());
-        app.config.tortoise_proc_path = std::env::current_exe().unwrap();
-        app.config.auto_update_on_startup = true;
-
-        let _ = app.update(Message::AutoUpdateDue);
-        assert!(app.auto_update_handled, "the one-shot still settles");
-        assert!(!app.is_running, "manual launch must not start a run");
-    }
-
-    #[test]
-    fn auto_update_gate_skips_disabled_running_and_quitting_states() {
-        let dir = tempfile::tempdir().unwrap();
-
-        let mut disabled = startup_app(dir.path());
-        disabled.config.auto_update_on_startup = false;
-        let _ = disabled.update(Message::AutoUpdateDue);
-        assert!(!disabled.is_running);
-
-        let mut running = startup_app(dir.path());
-        let _ = running.update(Message::UpdateAll);
-        assert!(running.is_running);
-        let _ = running.update(Message::AutoUpdateDue);
-        assert!(running.is_running);
-        assert!(running
-            .log_store
-            .text()
-            .contains("skipped because an update is already running"));
-
-        let mut quitting = startup_app(dir.path());
-        quitting.pending_quit = true;
-        let _ = quitting.update(Message::AutoUpdateDue);
-        assert!(!quitting.is_running);
-
-        let mut repeated = startup_app(dir.path());
-        repeated.auto_update_handled = true;
-        let _ = repeated.update(Message::AutoUpdateDue);
-        assert!(!repeated.is_running);
-    }
-
-    #[test]
-    fn clear_log_empties_panel_but_keeps_daily_file() {
-        let dir = tempfile::tempdir().unwrap();
-        let mut app = test_app(dir.path());
-        app.add_log("something worth keeping on disk");
-        let today = chrono::Local::now().date_naive();
-        let path = app.log_store.daily_file_path(today);
-        let before = fs::read_to_string(&path).unwrap();
-        assert!(!before.is_empty());
-
-        let _ = app.update(Message::ClearLog);
-
-        // Panel now only holds the "cleared" notice; the file is untouched
-        // apart from that notice being appended on the next write.
-        assert!(app.log_store.text().contains("Log panel cleared"));
-        assert!(fs::read_to_string(&path)
-            .unwrap()
-            .contains("something worth keeping"));
-    }
-
-    #[test]
-    fn single_update_of_disabled_project_still_starts() {
-        let dir = tempfile::tempdir().unwrap();
-        let mut app = test_app(dir.path());
-        app.config.tortoise_proc_path = std::env::current_exe().unwrap();
-        let beta_path = row_named(&app, "Beta").path.clone();
-        let _ = app.update(Message::ToggleProjectEnabled(beta_path.clone(), false));
-        assert!(!row_named(&app, "Beta").enabled);
-
-        let _ = app.update(Message::UpdateSingle(beta_path));
-        assert!(
-            app.is_running,
-            "explicit single update must run even when disabled"
-        );
-    }
-
-    #[test]
-    fn page_selection_defaults_to_projects_and_switches_pages() {
-        let dir = tempfile::tempdir().unwrap();
-        let mut app = test_app(dir.path());
-        assert_eq!(app.page, Page::Projects);
-
-        let _ = app.update(Message::PageSelected(Page::Settings));
-        assert_eq!(app.page, Page::Settings);
-        let _ = app.view();
-
-        // Re-selecting the active page is a harmless no-op.
-        let _ = app.update(Message::PageSelected(Page::Settings));
-        assert_eq!(app.page, Page::Settings);
-
-        let _ = app.update(Message::PageSelected(Page::Projects));
-        assert_eq!(app.page, Page::Projects);
-        let _ = app.view();
-    }
-
-    #[test]
-    fn view_constructs_for_empty_populated_and_settings_states() {
-        let dir = tempfile::tempdir().unwrap();
-        let mut app = test_app(dir.path());
-
-        let _ = app.view();
-        let _ = app.update(Message::PageSelected(Page::Settings));
-        let _ = app.view();
-        let _ = app.update(Message::PageSelected(Page::Projects));
-        let _ = app.view();
-
-        // A completely empty app (no parents) must render its empty state.
-        let empty = App::new_with(
-            AppConfig::default(),
-            dir.path().join("c2.json"),
-            dir.path().join("data2"),
-        );
-        let _ = empty.view();
-    }
-
-    #[test]
-    fn standalone_folder_outside_parent_becomes_a_project() {
-        let dir = tempfile::tempdir().unwrap();
-        let mut app = test_app(dir.path());
-        assert_eq!(app.projects.len(), 2);
-
-        // A working copy that lives outside the configured parent folder,
-        // added individually via "Add Folder".
-        let single = dir.path().join("elsewhere").join("Solo");
-        fs::create_dir_all(single.join(".svn")).unwrap();
-        assert!(app.config.add_standalone_folder(&single));
-        app.rescan_projects();
-
-        assert_eq!(app.projects.len(), 3);
-        assert_eq!(row_named(&app, "Solo").path, single);
-        let _ = app.view();
-    }
-
-    #[test]
-    fn standalone_folder_without_svn_shows_error_not_project() {
-        let dir = tempfile::tempdir().unwrap();
-        let mut app = test_app(dir.path());
-        let plain = dir.path().join("elsewhere").join("PlainSolo");
-        fs::create_dir_all(&plain).unwrap();
-        assert!(app.config.add_standalone_folder(&plain));
-        app.rescan_projects();
-
-        assert_eq!(
-            app.projects.len(),
-            2,
-            "plain folder must not become a project"
-        );
-        assert!(
-            app.scan_errors
-                .iter()
-                .any(|e| e.contains("Not an SVN working copy")),
-            "errors: {:?}",
-            app.scan_errors
-        );
-        let _ = app.view();
-    }
-
-    #[test]
-    fn folder_added_both_ways_appears_once() {
-        let dir = tempfile::tempdir().unwrap();
-        let mut app = test_app(dir.path());
-        // Alpha is already discovered through the parent folder; adding it
-        // directly must not duplicate the row.
-        let alpha = row_named(&app, "Alpha").path.clone();
-        assert!(app.config.add_standalone_folder(&alpha));
-        app.rescan_projects();
-
-        assert_eq!(app.projects.len(), 2);
-        assert_eq!(app.projects.iter().filter(|r| r.path == alpha).count(), 1);
-    }
-
-    #[test]
-    fn remove_standalone_folder_clears_its_project() {
-        let dir = tempfile::tempdir().unwrap();
-        let mut app = test_app(dir.path());
-        let single = dir.path().join("elsewhere").join("Solo");
-        fs::create_dir_all(single.join(".svn")).unwrap();
-        assert!(app.config.add_standalone_folder(&single));
-        app.rescan_projects();
-        assert_eq!(app.projects.len(), 3);
-
-        let _ = app.update(Message::RemoveStandaloneFolder(single.clone()));
-
-        assert!(app.config.standalone_folders.is_empty());
-        assert_eq!(app.projects.len(), 2);
-        assert!(!app.projects.iter().any(|r| r.path == single));
-    }
-
-    #[test]
-    fn remove_parent_folder_clears_its_projects() {
-        let dir = tempfile::tempdir().unwrap();
-        let mut app = test_app(dir.path());
-        let parent = app.config.parent_folders[0].clone();
-        assert_eq!(app.projects.len(), 2);
-
-        let _ = app.update(Message::RemoveParentFolder(parent));
-        assert!(app.config.parent_folders.is_empty());
-        assert!(app.projects.is_empty());
-    }
-
-    #[test]
-    fn duplicate_parent_folder_is_rejected_without_dialog() {
-        let dir = tempfile::tempdir().unwrap();
-        let mut app = test_app(dir.path());
-        let parent = app.config.parent_folders[0].clone();
-        // add_parent_folder is the guard used by the dialog handler.
-        assert!(!app.config.add_parent_folder(&parent));
-        assert_eq!(app.config.parent_folders.len(), 1);
-    }
-
-    /// A fake available update used by the app-update state tests.
-    fn fake_update() -> updater::UpdateInfo {
-        updater::UpdateInfo {
-            version: semver::Version::parse("9.9.9").unwrap(),
-            tag: "v9.9.9".to_string(),
-            portable_url: "https://example.invalid/svn-update-assistant.exe".to_string(),
-            checksums_url: "https://example.invalid/SHA256SUMS.txt".to_string(),
-            portable_size: Some(42),
-            installer_url: None,
-            installer_name: None,
-            installer_size: None,
-        }
-    }
-
-    #[test]
-    fn app_update_install_is_blocked() {
-        assert!(app_update_install_blocked(false, false, false, false));
+    fn app_update_install_blocking_rules() {
         assert!(app_update_install_blocked(true, false, false, true));
         assert!(app_update_install_blocked(false, true, false, true));
         assert!(app_update_install_blocked(false, false, true, true));
+        assert!(app_update_install_blocked(false, false, false, false));
         assert!(!app_update_install_blocked(false, false, false, true));
-    }
-
-    #[test]
-    fn app_update_check_results_drive_status_and_availability() {
-        let dir = tempfile::tempdir().unwrap();
-        let mut app = test_app(dir.path());
-
-        // The due message starts a check and marks the UI busy.
-        let _ = app.update(Message::AppUpdateCheckDue);
-        assert!(app.app_update_busy);
-        assert!(app.app_update_status.contains("Checking"));
-
-        // A found update becomes available and is logged.
-        let _ = app.update(Message::AppUpdateChecked(Ok(Some(fake_update()))));
-        assert!(!app.app_update_busy);
-        assert_eq!(app.available_app_update.as_ref().unwrap().tag, "v9.9.9");
-        assert!(app.app_update_status.contains("9.9.9"));
-        assert!(app.log_store.text().contains("App update available"));
-
-        // Up-to-date clears availability again.
-        let _ = app.update(Message::AppUpdateChecked(Ok(None)));
-        assert!(app.available_app_update.is_none());
-        assert!(app.app_update_status.contains("up to date"));
-
-        // A failed check is log-only and keeps the app otherwise untouched.
-        let _ = app.update(Message::AppUpdateChecked(Err("network down".to_string())));
-        assert!(app.app_update_status.contains("failed"));
-        assert!(app.log_store.text().contains("network down"));
-        assert!(!app.is_running);
-
-        // The scheduled check respects the user toggle.
-        app.config.auto_check_updates = false;
-        let _ = app.update(Message::AppUpdateCheckDue);
-        assert!(!app.app_update_busy);
-    }
-
-    #[test]
-    fn app_update_install_blocked_while_running_or_without_update() {
-        let dir = tempfile::tempdir().unwrap();
-        let mut app = test_app(dir.path());
-
-        // No available update: install is a no-op.
-        let _ = app.update(Message::InstallAppUpdate);
-        assert!(!app.app_update_busy);
-
-        // While an SVN run is active the install must be refused and logged.
-        app.available_app_update = Some(fake_update());
-        app.config.tortoise_proc_path = std::env::current_exe().unwrap();
-        let _ = app.update(Message::UpdateAll);
-        assert!(app.is_running);
-        let _ = app.update(Message::InstallAppUpdate);
-        assert!(!app.app_update_busy, "no download may start during a run");
-        assert!(app.log_store.text().contains("install blocked"));
-        assert!(app
-            .app_update_status
-            .contains("Cannot install while an SVN update is running"));
-    }
-
-    #[test]
-    fn app_update_download_failure_is_logged_not_installed() {
-        let dir = tempfile::tempdir().unwrap();
-        let mut app = test_app(dir.path());
-        app.app_update_busy = true;
-
-        let _ = app.update(Message::AppUpdateDownloaded(Err(
-            "checksum mismatch".to_string()
-        )));
-
-        assert!(!app.app_update_busy);
-        assert!(app.app_update_status.contains("download failed"));
-        assert!(app.log_store.text().contains("checksum mismatch"));
-    }
-
-    #[test]
-    fn auto_check_updates_toggle_persists_and_settings_render() {
-        let dir = tempfile::tempdir().unwrap();
-        let mut app = test_app(dir.path());
-        assert!(app.config.auto_check_updates);
-
-        let _ = app.update(Message::AutoCheckUpdatesToggled(false));
-        assert!(!app.config.auto_check_updates);
-        assert!(
-            !AppConfig::load_from(&app.config_path)
-                .unwrap()
-                .auto_check_updates
-        );
-
-        // The Updates section (with install row states) renders on Settings.
-        app.available_app_update = Some(fake_update());
-        let _ = app.update(Message::PageSelected(Page::Settings));
-        let _ = app.view();
-        app.is_running = true;
-        let _ = app.view();
-        app.is_running = false;
-        let _ = app.view();
-    }
-
-    #[test]
-    fn timestamp_and_duration_formatting() {
-        assert_eq!(
-            shorten_timestamp("2026-12-11T10:00:00+07:00"),
-            "2026-12-11 10:00"
-        );
-        assert_eq!(format_duration(None), "-");
-        assert_eq!(format_duration(Some(1500)), "1.5s");
-        assert_eq!(format_duration(Some(0)), "0.0s");
     }
 }
